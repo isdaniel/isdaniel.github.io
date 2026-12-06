@@ -4133,6 +4133,105 @@ email_url: dog830228@gmail.com
       </tags>
   </entry>
   <entry>
+    <title>高併發系統系列-使用lock &amp; Interlocked CAS(compare and swap)</title>
+    <url>/high-concurrency-atomic-cas-algorithm/</url>
+    <content><![CDATA[<h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>在之前我有寫一篇關於資料庫的<a href="/acid/">ACID</a>分享RDBMS資料庫基本原則</p>
+<p>假如我們系統是一個多執行續高併發系統也要注意Atomic不然會造成資料會有Data Racing導致bug產生..</p>
+<p>本文使用範例在我github上<a target="_blank" rel="noopener" href="https://github.com/isdaniel/BlogSample/tree/master/src/Samples/CAS_Lock">CAS_Lock</a>有興趣的人可以參考.</p>
+<h2 id="沒有注意Atomic會導致的問題"><a href="#沒有注意Atomic會導致的問題" class="headerlink" title="沒有注意Atomic會導致的問題"></a>沒有注意Atomic會導致的問題</h2><p>我是我們公司擔任技術面試官之一，假如面試者說他實作過<strong>高併發系統</strong>。</p>
+<p>我就會先問以下問題來辨別是否要更深入面試<strong>高併發系統</strong>相關問題.</p>
+<p>下面Sample Code是這樣.</p>
+<p>我用<code>Task</code>假裝高併發，下面有一個<code>Member</code>類別預設給100000元的Balance</p>
+<p>有一個<code>UpdateBalance</code>每呼叫一次就扣10元，我透過<code>For</code>跑10000次</p>
+<p>理論上我預期在跑完下面顯示Balance會員餘額是0 (因為 10000*10 &#x3D; 100000).</p>
+<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="keyword">class</span> <span class="title">Program</span></span><br><span class="line">&#123;</span><br><span class="line">	<span class="function"><span class="keyword">static</span> <span class="keyword">void</span> <span class="title">Main</span>(<span class="params"><span class="built_in">string</span>[] <span class="keyword">args</span></span>)</span></span><br><span class="line">	&#123;</span><br><span class="line">		Member member = <span class="keyword">new</span> Member() &#123; Balance = <span class="number">100000</span> &#125;;</span><br><span class="line">		List&lt;Task&gt; tasks = <span class="keyword">new</span> List&lt;Task&gt;();</span><br><span class="line">		<span class="keyword">for</span> (<span class="built_in">int</span> i = <span class="number">0</span>; i &lt; <span class="number">10000</span>; i++)</span><br><span class="line">		&#123;</span><br><span class="line">			tasks.Add(Task.Run(() =&gt; member.UpdateBalance()));</span><br><span class="line">		&#125;</span><br><span class="line"></span><br><span class="line">		Task.WaitAll(tasks.ToArray());</span><br><span class="line"></span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;member remaining balance is <span class="subst">&#123;member.Balance&#125;</span>&quot;</span>);</span><br><span class="line">		Console.ReadKey();</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title">Member</span> &#123;</span><br><span class="line">	<span class="keyword">public</span> <span class="built_in">decimal</span> Balance &#123; <span class="keyword">get</span>; <span class="keyword">set</span>; &#125;</span><br><span class="line"></span><br><span class="line">	<span class="function"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title">UpdateBalance</span>()</span></span><br><span class="line">	&#123;</span><br><span class="line">		Balance -= <span class="number">10</span>;</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p><img data-src="https://i.imgur.com/44M2Jr7.png"></p>
+<p>但執行後蠻常會是不等於0!!</p>
+<p>這時我會問面試者兩個問題</p>
+<ul>
+<li>為什麼會不等於0</li>
+<li>如果要解決你會怎麼解決這個問題?</li>
+</ul>
+<p>如果知道的人可以跳到CAS部分，如果不知原因我下面會跟大家分享</p>
+<h3 id="為什麼會不等於0"><a href="#為什麼會不等於0" class="headerlink" title="為什麼會不等於0"></a>為什麼會不等於0</h3><p>這個問題牽扯到Thread是如何對於變數操作的，Thread在操作變數之前會把資料複製一份進Thread Context中在操作我們要步驟</p>
+<p>所以在<code>Balance -= 10;</code>這段程式碼會拆成下面動作</p>
+<ol>
+<li>將執行個體變數中的值載入至register。</li>
+<li>將載入值減10</li>
+<li>將異動後值放回原本值的Memory。</li>
+</ol>
+<p>因為以上步驟，假如同一時間有兩個不同的Thread取到的Balance都是1000，並個別對於Balance減10元，我們原本預期這是兩個操作（預期資料為980）</p>
+<p>但因為取的瞬間都是1000-10&#x3D;990把數值放回變數中就導致少扣一個10元…</p>
+<p>概念如下圖.</p>
+<p><img data-src="https://i.imgur.com/zXprOIe.png"></p>
+<p>知道原因了要解決就簡單了.</p>
+<h3 id="使用Lock解決"><a href="#使用Lock解決" class="headerlink" title="使用Lock解決"></a>使用Lock解決</h3><p>因為這段程式碼遇到Data Raceing在同一個時間有兩個不同的Thread對於資料競爭</p>
+<p>如果要避免競爭lock是一個比較方便的方式，他可以保證一瞬間只有一個Thread(Session)來執行某段程式碼(通常會放在異動資料那部分)來保證Isolation.</p>
+<p>下面是使用lock版本的程式碼，能看到我在<code>Balance -= 10;</code>這一段使用lock來確保每一個瞬間只有一個Thread可以異動資料，其他的Thread需要blocking等他完成</p>
+<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="keyword">class</span> <span class="title">Program</span></span><br><span class="line">&#123;</span><br><span class="line">	<span class="keyword">static</span> <span class="built_in">object</span> _lock = <span class="keyword">new</span> <span class="built_in">object</span>();</span><br><span class="line">	<span class="function"><span class="keyword">static</span> <span class="keyword">void</span> <span class="title">Main</span>(<span class="params"><span class="built_in">string</span>[] <span class="keyword">args</span></span>)</span></span><br><span class="line">	&#123;</span><br><span class="line">		Member member = <span class="keyword">new</span> Member() &#123; Balance = <span class="number">100000</span> &#125;;</span><br><span class="line">		List&lt;Task&gt; tasks = <span class="keyword">new</span> List&lt;Task&gt;();</span><br><span class="line">		<span class="keyword">for</span> (<span class="built_in">int</span> i = <span class="number">0</span>; i &lt; <span class="number">10000</span>; i++)</span><br><span class="line">		&#123;</span><br><span class="line">			tasks.Add(Task.Run(() =&gt; member.UpdateBalance()));</span><br><span class="line">		&#125;</span><br><span class="line"></span><br><span class="line">		Task.WaitAll(tasks.ToArray());</span><br><span class="line"></span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;member remaining balance is <span class="subst">&#123;member.Balance&#125;</span>&quot;</span>);</span><br><span class="line">		Console.ReadKey();</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title">Member</span> &#123;</span><br><span class="line">	<span class="comment">//here</span></span><br><span class="line">	<span class="built_in">object</span> _lock = <span class="keyword">new</span> <span class="built_in">object</span>();</span><br><span class="line"></span><br><span class="line">	<span class="keyword">public</span> <span class="built_in">decimal</span> Balance &#123; <span class="keyword">get</span>; <span class="keyword">set</span>; &#125;</span><br><span class="line"></span><br><span class="line">	<span class="function"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title">UpdateBalance</span>()</span></span><br><span class="line">	&#123;</span><br><span class="line">		<span class="keyword">lock</span> (_lock)</span><br><span class="line">		&#123;</span><br><span class="line">			Balance -= <span class="number">10</span>;</span><br><span class="line">		&#125;</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>使用lock之後能發現不管執行幾次資料都會如我們預期顯示.</p>
+<p>使用lock執行概念圖如下.</p>
+<p>在同一時間我們會把要執行程式 利用一個類似保護網的方式，確保同一時間只有一個Thread來做操作.</p>
+<p>Thread2取得lock在操作Thread1就必須等待Thread2執行完,在取值&#x3D;&gt;改值..等等動作</p>
+<p><img data-src="https://i.imgur.com/BUCajHn.png"></p>
+<blockquote>
+<p>只是使用lock會降低些許吞吐量(但資料正確性是最重要的)，所以要注意使用lock範圍大小</p>
+</blockquote>
+<h2 id="CAS-compare-and-swap-提高效率"><a href="#CAS-compare-and-swap-提高效率" class="headerlink" title="CAS(compare and swap)提高效率"></a>CAS(compare and swap)提高效率</h2><p><a target="_blank" rel="noopener" href="https://zh.wikipedia.org/zh-tw/%E6%AF%94%E8%BE%83%E5%B9%B6%E4%BA%A4%E6%8D%A2">CAS</a>是利用compare and swap來確保資料Atomic.</p>
+<blockquote>
+<p>因為CAS可以取得數值記憶體空間來比較給值並且他也是一條CPU原語具有原子性 <a target="_blank" rel="noopener" href="https://www.itsfun.com.tw/CAS/wiki-5145541-4270731">cpu 硬體同步原語</a></p>
+</blockquote>
+<p>前面有說過在<code>Balance -= 10;</code>這段程式碼會拆成下面動作</p>
+<ol>
+<li>將執行個體變數中的值載入至register。</li>
+<li>將載入值減10</li>
+<li>將異動後值放回原本值的Memory。</li>
+</ol>
+<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line">balance -= <span class="number">10</span>;</span><br></pre></td></tr></table></figure>
+
+<p>會拆解成類似下面動作</p>
+<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="built_in">int</span> temp = balance;</span><br><span class="line">temp = temp <span class="number">-10</span>;</span><br><span class="line">balance = temp;</span><br></pre></td></tr></table></figure>
+
+<p>假如在取balance(附值給temp)跟把值重新寫入balance中間有其他Thread來操作，就會造成所謂Data Racing，因為對於我們來說上面後兩部有不可分割性(Atomic).</p>
+<p>而這時候我們就可以使用CAS算法來幫我們解決問題，在C#如果我們想要達成變數修改的Atomic可以透過<code>Interlocked</code>類別</p>
+<h3 id="使用Interlocked提高效率"><a href="#使用Interlocked提高效率" class="headerlink" title="使用Interlocked提高效率"></a>使用Interlocked提高效率</h3><p>在C#中我們可以使用<a target="_blank" rel="noopener" href="https://docs.microsoft.com/zh-tw/dotnet/api/system.threading.interlocked?view=net-5.0">Interlocked</a>這個類別</p>
+<p>對於<code>Int</code>,<code>Long</code>相關操作都有封裝成method.</p>
+<p>下面這段虛擬碼解釋<code>balance -= 10;</code>CAS中類似下面效果</p>
+<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="comment">//original</span></span><br><span class="line"><span class="built_in">int</span> temp = balance;</span><br><span class="line">temp = temp <span class="number">-10</span>;</span><br><span class="line">balance = temp;</span><br><span class="line"></span><br><span class="line"><span class="comment">//CAS </span></span><br><span class="line"><span class="built_in">int</span> oldValue = balance;</span><br><span class="line"><span class="built_in">int</span> newValue = oldValue - <span class="number">1</span>;</span><br><span class="line"><span class="comment">//compare value source and set</span></span><br><span class="line">Interlocked.CompareExchange(<span class="keyword">ref</span> balance,newValue,oldValue);</span><br><span class="line"></span><br><span class="line"><span class="comment">//Interlocked.CompareExchange類似下面做法，但具有Atomic</span></span><br><span class="line"><span class="comment">//if(ref balance == oldValue)&#123;</span></span><br><span class="line"><span class="comment">//	balance = newValue;</span></span><br><span class="line"><span class="comment">//&#125;</span></span><br></pre></td></tr></table></figure>
+
+<p>主要是把compare value source and set這段包成一個不可分割區段達到Atomic.</p>
+<p>＞ 我上面用<code>ref</code>來表示從記憶體位置取得<code>balance</code>原始資料</p>
+<ul>
+<li><code>CompareExchange</code>:把值改成另一個數值 具有Atomic (比較並交換)</li>
+<li><code>Decrement</code>:把數值– 具有Atomic</li>
+<li><code>Increment</code>:把數值++ 具有Atomic</li>
+</ul>
+<p>除了上面我們還可以針對Reference Type做Atomic有興趣的人在自行了解</p>
+<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="keyword">class</span> <span class="title">Program</span></span><br><span class="line">&#123;</span><br><span class="line">	<span class="keyword">static</span> <span class="built_in">object</span> _lock = <span class="keyword">new</span> <span class="built_in">object</span>();</span><br><span class="line">	<span class="function"><span class="keyword">static</span> <span class="keyword">void</span> <span class="title">Main</span>(<span class="params"><span class="built_in">string</span>[] <span class="keyword">args</span></span>)</span></span><br><span class="line">	&#123;</span><br><span class="line">		Stopwatch sw = <span class="keyword">new</span> Stopwatch();</span><br><span class="line">		<span class="built_in">int</span> balanceValue = <span class="number">10000000</span>;</span><br><span class="line">		Member member = <span class="keyword">new</span> Member() &#123; Balance = balanceValue &#125;;</span><br><span class="line">		List&lt;Task&gt; tasks = <span class="keyword">new</span> List&lt;Task&gt;();</span><br><span class="line">		sw.Start();</span><br><span class="line">		<span class="keyword">for</span> (<span class="built_in">int</span> i = <span class="number">0</span>; i &lt; <span class="number">1000000</span>; i++)</span><br><span class="line">		&#123;</span><br><span class="line">			tasks.Add(Task.Run(() =&gt; member.UpdateBalance()));</span><br><span class="line">		&#125;</span><br><span class="line">		Task.WaitAll(tasks.ToArray());</span><br><span class="line">		sw.Stop();</span><br><span class="line">		Console.WriteLine(<span class="string">&quot;Lock Version&quot;</span>);</span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;member remaining balance is <span class="subst">&#123;member.Balance&#125;</span>&quot;</span>);</span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;Exec Time Cost : <span class="subst">&#123;sw.ElapsedMilliseconds&#125;</span>&quot;</span>);</span><br><span class="line"></span><br><span class="line">		tasks.Clear();</span><br><span class="line">		member.Balance = balanceValue;</span><br><span class="line">		sw.Restart();</span><br><span class="line">		<span class="keyword">for</span> (<span class="built_in">int</span> i = <span class="number">0</span>; i &lt; <span class="number">1000000</span>; i++)</span><br><span class="line">		&#123;</span><br><span class="line">			tasks.Add(Task.Run(() =&gt; member.UpdateBalanceByInterlock()));</span><br><span class="line">		&#125;</span><br><span class="line">		Task.WaitAll(tasks.ToArray());</span><br><span class="line">		sw.Stop();</span><br><span class="line">		Console.WriteLine(<span class="string">&quot;InterLocked Version:&quot;</span>);</span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;member remaining balance is <span class="subst">&#123;member.Balance&#125;</span>&quot;</span>);</span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;Exec Time Cost : <span class="subst">&#123;sw.ElapsedMilliseconds&#125;</span>&quot;</span>);</span><br><span class="line"></span><br><span class="line">		Console.ReadKey();</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title">Member</span></span><br><span class="line">&#123;</span><br><span class="line">	<span class="built_in">object</span> _lock = <span class="keyword">new</span> <span class="built_in">object</span>();</span><br><span class="line"></span><br><span class="line">	<span class="keyword">public</span> <span class="built_in">int</span> Balance;</span><br><span class="line"></span><br><span class="line">	<span class="function"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title">UpdateBalance</span>()</span></span><br><span class="line">	&#123;</span><br><span class="line">		<span class="keyword">lock</span> (_lock)</span><br><span class="line">		&#123;</span><br><span class="line">			Balance -= <span class="number">10</span>;</span><br><span class="line">		&#125;</span><br><span class="line">	&#125;</span><br><span class="line"></span><br><span class="line">	<span class="function"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title">UpdateBalanceByInterlock</span>()</span></span><br><span class="line">	&#123;</span><br><span class="line">		<span class="built_in">int</span> val;</span><br><span class="line">		<span class="keyword">do</span></span><br><span class="line">		&#123;</span><br><span class="line">			val = Balance;</span><br><span class="line">		&#125;</span><br><span class="line">		<span class="keyword">while</span> (val != Interlocked.CompareExchange(<span class="keyword">ref</span> Balance, val - <span class="number">10</span>, val));</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>下圖是比較兩者執行時間還有併發計算數值，能發現數值兩個都正確計算出0，但Interlocked執行時間少於lock版本.</p>
+<p><img data-src="https://i.imgur.com/eMjYN6P.png"></p>
+<p>Interlocked效率會比較高是因為block會造成Thread的blocking等待浪費,但Interlocked核心概念是在這段話Atomic<strong>取得資料跟原職比較(如果資料還沒改就把值修改進Memory中)</strong></p>
+<p>所以效率就會比lock好很多</p>
+<h2 id="小結"><a href="#小結" class="headerlink" title="小結"></a>小結</h2><p>在有些情境適合使用Lock(例如許多操作需要有一致的Atomic)就比較適合.</p>
+<p>Interlocked適合用在對於數值的Atomic.</p>
+<p>在多執行緒的世界中要顧慮的點真的很多，稍有不甚就會造成很多錯誤.</p>
+<p>因為多執行緒有許多地方需要注意,不然執行效率會不如單執行緒.</p>
+<p>我慢慢可以理解為什麼Redis,Node.js一開始要使用 single Thread 來運作了…</p>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>： <a href="https://isdaniel.github.io/high-concurrency-atomic-cas-algorithm/">https://isdaniel.github.io/high-concurrency-atomic-cas-algorithm/</a> <br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+]]></content>
+      <categories>
+        <category>C#</category>
+        <category>atomic</category>
+      </categories>
+      <tags>
+        <tag>C#</tag>
+        <tag>atomic</tag>
+      </tags>
+  </entry>
+  <entry>
     <title>Asp.net HttpHandler vs HttpModule 詳細解說.</title>
     <url>/httphandler-httpmodule/</url>
     <content><![CDATA[<h2 id="前言："><a href="#前言：" class="headerlink" title="前言："></a>前言：</h2><p><code>Asp.net</code> 是一個<code>pipeline</code>的模型</p>
@@ -4448,105 +4547,6 @@ email_url: dog830228@gmail.com
         <tag>IOC</tag>
         <tag>Autofac</tag>
         <tag>Design-Pattern</tag>
-      </tags>
-  </entry>
-  <entry>
-    <title>高併發系統系列-使用lock &amp; Interlocked CAS(compare and swap)</title>
-    <url>/high-concurrency-atomic-cas-algorithm/</url>
-    <content><![CDATA[<h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>在之前我有寫一篇關於資料庫的<a href="/acid/">ACID</a>分享RDBMS資料庫基本原則</p>
-<p>假如我們系統是一個多執行續高併發系統也要注意Atomic不然會造成資料會有Data Racing導致bug產生..</p>
-<p>本文使用範例在我github上<a target="_blank" rel="noopener" href="https://github.com/isdaniel/BlogSample/tree/master/src/Samples/CAS_Lock">CAS_Lock</a>有興趣的人可以參考.</p>
-<h2 id="沒有注意Atomic會導致的問題"><a href="#沒有注意Atomic會導致的問題" class="headerlink" title="沒有注意Atomic會導致的問題"></a>沒有注意Atomic會導致的問題</h2><p>我是我們公司擔任技術面試官之一，假如面試者說他實作過<strong>高併發系統</strong>。</p>
-<p>我就會先問以下問題來辨別是否要更深入面試<strong>高併發系統</strong>相關問題.</p>
-<p>下面Sample Code是這樣.</p>
-<p>我用<code>Task</code>假裝高併發，下面有一個<code>Member</code>類別預設給100000元的Balance</p>
-<p>有一個<code>UpdateBalance</code>每呼叫一次就扣10元，我透過<code>For</code>跑10000次</p>
-<p>理論上我預期在跑完下面顯示Balance會員餘額是0 (因為 10000*10 &#x3D; 100000).</p>
-<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="keyword">class</span> <span class="title">Program</span></span><br><span class="line">&#123;</span><br><span class="line">	<span class="function"><span class="keyword">static</span> <span class="keyword">void</span> <span class="title">Main</span>(<span class="params"><span class="built_in">string</span>[] <span class="keyword">args</span></span>)</span></span><br><span class="line">	&#123;</span><br><span class="line">		Member member = <span class="keyword">new</span> Member() &#123; Balance = <span class="number">100000</span> &#125;;</span><br><span class="line">		List&lt;Task&gt; tasks = <span class="keyword">new</span> List&lt;Task&gt;();</span><br><span class="line">		<span class="keyword">for</span> (<span class="built_in">int</span> i = <span class="number">0</span>; i &lt; <span class="number">10000</span>; i++)</span><br><span class="line">		&#123;</span><br><span class="line">			tasks.Add(Task.Run(() =&gt; member.UpdateBalance()));</span><br><span class="line">		&#125;</span><br><span class="line"></span><br><span class="line">		Task.WaitAll(tasks.ToArray());</span><br><span class="line"></span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;member remaining balance is <span class="subst">&#123;member.Balance&#125;</span>&quot;</span>);</span><br><span class="line">		Console.ReadKey();</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title">Member</span> &#123;</span><br><span class="line">	<span class="keyword">public</span> <span class="built_in">decimal</span> Balance &#123; <span class="keyword">get</span>; <span class="keyword">set</span>; &#125;</span><br><span class="line"></span><br><span class="line">	<span class="function"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title">UpdateBalance</span>()</span></span><br><span class="line">	&#123;</span><br><span class="line">		Balance -= <span class="number">10</span>;</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
-
-<p><img data-src="https://i.imgur.com/44M2Jr7.png"></p>
-<p>但執行後蠻常會是不等於0!!</p>
-<p>這時我會問面試者兩個問題</p>
-<ul>
-<li>為什麼會不等於0</li>
-<li>如果要解決你會怎麼解決這個問題?</li>
-</ul>
-<p>如果知道的人可以跳到CAS部分，如果不知原因我下面會跟大家分享</p>
-<h3 id="為什麼會不等於0"><a href="#為什麼會不等於0" class="headerlink" title="為什麼會不等於0"></a>為什麼會不等於0</h3><p>這個問題牽扯到Thread是如何對於變數操作的，Thread在操作變數之前會把資料複製一份進Thread Context中在操作我們要步驟</p>
-<p>所以在<code>Balance -= 10;</code>這段程式碼會拆成下面動作</p>
-<ol>
-<li>將執行個體變數中的值載入至register。</li>
-<li>將載入值減10</li>
-<li>將異動後值放回原本值的Memory。</li>
-</ol>
-<p>因為以上步驟，假如同一時間有兩個不同的Thread取到的Balance都是1000，並個別對於Balance減10元，我們原本預期這是兩個操作（預期資料為980）</p>
-<p>但因為取的瞬間都是1000-10&#x3D;990把數值放回變數中就導致少扣一個10元…</p>
-<p>概念如下圖.</p>
-<p><img data-src="https://i.imgur.com/zXprOIe.png"></p>
-<p>知道原因了要解決就簡單了.</p>
-<h3 id="使用Lock解決"><a href="#使用Lock解決" class="headerlink" title="使用Lock解決"></a>使用Lock解決</h3><p>因為這段程式碼遇到Data Raceing在同一個時間有兩個不同的Thread對於資料競爭</p>
-<p>如果要避免競爭lock是一個比較方便的方式，他可以保證一瞬間只有一個Thread(Session)來執行某段程式碼(通常會放在異動資料那部分)來保證Isolation.</p>
-<p>下面是使用lock版本的程式碼，能看到我在<code>Balance -= 10;</code>這一段使用lock來確保每一個瞬間只有一個Thread可以異動資料，其他的Thread需要blocking等他完成</p>
-<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="keyword">class</span> <span class="title">Program</span></span><br><span class="line">&#123;</span><br><span class="line">	<span class="keyword">static</span> <span class="built_in">object</span> _lock = <span class="keyword">new</span> <span class="built_in">object</span>();</span><br><span class="line">	<span class="function"><span class="keyword">static</span> <span class="keyword">void</span> <span class="title">Main</span>(<span class="params"><span class="built_in">string</span>[] <span class="keyword">args</span></span>)</span></span><br><span class="line">	&#123;</span><br><span class="line">		Member member = <span class="keyword">new</span> Member() &#123; Balance = <span class="number">100000</span> &#125;;</span><br><span class="line">		List&lt;Task&gt; tasks = <span class="keyword">new</span> List&lt;Task&gt;();</span><br><span class="line">		<span class="keyword">for</span> (<span class="built_in">int</span> i = <span class="number">0</span>; i &lt; <span class="number">10000</span>; i++)</span><br><span class="line">		&#123;</span><br><span class="line">			tasks.Add(Task.Run(() =&gt; member.UpdateBalance()));</span><br><span class="line">		&#125;</span><br><span class="line"></span><br><span class="line">		Task.WaitAll(tasks.ToArray());</span><br><span class="line"></span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;member remaining balance is <span class="subst">&#123;member.Balance&#125;</span>&quot;</span>);</span><br><span class="line">		Console.ReadKey();</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title">Member</span> &#123;</span><br><span class="line">	<span class="comment">//here</span></span><br><span class="line">	<span class="built_in">object</span> _lock = <span class="keyword">new</span> <span class="built_in">object</span>();</span><br><span class="line"></span><br><span class="line">	<span class="keyword">public</span> <span class="built_in">decimal</span> Balance &#123; <span class="keyword">get</span>; <span class="keyword">set</span>; &#125;</span><br><span class="line"></span><br><span class="line">	<span class="function"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title">UpdateBalance</span>()</span></span><br><span class="line">	&#123;</span><br><span class="line">		<span class="keyword">lock</span> (_lock)</span><br><span class="line">		&#123;</span><br><span class="line">			Balance -= <span class="number">10</span>;</span><br><span class="line">		&#125;</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
-
-<p>使用lock之後能發現不管執行幾次資料都會如我們預期顯示.</p>
-<p>使用lock執行概念圖如下.</p>
-<p>在同一時間我們會把要執行程式 利用一個類似保護網的方式，確保同一時間只有一個Thread來做操作.</p>
-<p>Thread2取得lock在操作Thread1就必須等待Thread2執行完,在取值&#x3D;&gt;改值..等等動作</p>
-<p><img data-src="https://i.imgur.com/BUCajHn.png"></p>
-<blockquote>
-<p>只是使用lock會降低些許吞吐量(但資料正確性是最重要的)，所以要注意使用lock範圍大小</p>
-</blockquote>
-<h2 id="CAS-compare-and-swap-提高效率"><a href="#CAS-compare-and-swap-提高效率" class="headerlink" title="CAS(compare and swap)提高效率"></a>CAS(compare and swap)提高效率</h2><p><a target="_blank" rel="noopener" href="https://zh.wikipedia.org/zh-tw/%E6%AF%94%E8%BE%83%E5%B9%B6%E4%BA%A4%E6%8D%A2">CAS</a>是利用compare and swap來確保資料Atomic.</p>
-<blockquote>
-<p>因為CAS可以取得數值記憶體空間來比較給值並且他也是一條CPU原語具有原子性 <a target="_blank" rel="noopener" href="https://www.itsfun.com.tw/CAS/wiki-5145541-4270731">cpu 硬體同步原語</a></p>
-</blockquote>
-<p>前面有說過在<code>Balance -= 10;</code>這段程式碼會拆成下面動作</p>
-<ol>
-<li>將執行個體變數中的值載入至register。</li>
-<li>將載入值減10</li>
-<li>將異動後值放回原本值的Memory。</li>
-</ol>
-<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line">balance -= <span class="number">10</span>;</span><br></pre></td></tr></table></figure>
-
-<p>會拆解成類似下面動作</p>
-<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="built_in">int</span> temp = balance;</span><br><span class="line">temp = temp <span class="number">-10</span>;</span><br><span class="line">balance = temp;</span><br></pre></td></tr></table></figure>
-
-<p>假如在取balance(附值給temp)跟把值重新寫入balance中間有其他Thread來操作，就會造成所謂Data Racing，因為對於我們來說上面後兩部有不可分割性(Atomic).</p>
-<p>而這時候我們就可以使用CAS算法來幫我們解決問題，在C#如果我們想要達成變數修改的Atomic可以透過<code>Interlocked</code>類別</p>
-<h3 id="使用Interlocked提高效率"><a href="#使用Interlocked提高效率" class="headerlink" title="使用Interlocked提高效率"></a>使用Interlocked提高效率</h3><p>在C#中我們可以使用<a target="_blank" rel="noopener" href="https://docs.microsoft.com/zh-tw/dotnet/api/system.threading.interlocked?view=net-5.0">Interlocked</a>這個類別</p>
-<p>對於<code>Int</code>,<code>Long</code>相關操作都有封裝成method.</p>
-<p>下面這段虛擬碼解釋<code>balance -= 10;</code>CAS中類似下面效果</p>
-<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="comment">//original</span></span><br><span class="line"><span class="built_in">int</span> temp = balance;</span><br><span class="line">temp = temp <span class="number">-10</span>;</span><br><span class="line">balance = temp;</span><br><span class="line"></span><br><span class="line"><span class="comment">//CAS </span></span><br><span class="line"><span class="built_in">int</span> oldValue = balance;</span><br><span class="line"><span class="built_in">int</span> newValue = oldValue - <span class="number">1</span>;</span><br><span class="line"><span class="comment">//compare value source and set</span></span><br><span class="line">Interlocked.CompareExchange(<span class="keyword">ref</span> balance,newValue,oldValue);</span><br><span class="line"></span><br><span class="line"><span class="comment">//Interlocked.CompareExchange類似下面做法，但具有Atomic</span></span><br><span class="line"><span class="comment">//if(ref balance == oldValue)&#123;</span></span><br><span class="line"><span class="comment">//	balance = newValue;</span></span><br><span class="line"><span class="comment">//&#125;</span></span><br></pre></td></tr></table></figure>
-
-<p>主要是把compare value source and set這段包成一個不可分割區段達到Atomic.</p>
-<p>＞ 我上面用<code>ref</code>來表示從記憶體位置取得<code>balance</code>原始資料</p>
-<ul>
-<li><code>CompareExchange</code>:把值改成另一個數值 具有Atomic (比較並交換)</li>
-<li><code>Decrement</code>:把數值– 具有Atomic</li>
-<li><code>Increment</code>:把數值++ 具有Atomic</li>
-</ul>
-<p>除了上面我們還可以針對Reference Type做Atomic有興趣的人在自行了解</p>
-<figure class="highlight c#"><table><tr><td class="code"><pre><span class="line"><span class="keyword">class</span> <span class="title">Program</span></span><br><span class="line">&#123;</span><br><span class="line">	<span class="keyword">static</span> <span class="built_in">object</span> _lock = <span class="keyword">new</span> <span class="built_in">object</span>();</span><br><span class="line">	<span class="function"><span class="keyword">static</span> <span class="keyword">void</span> <span class="title">Main</span>(<span class="params"><span class="built_in">string</span>[] <span class="keyword">args</span></span>)</span></span><br><span class="line">	&#123;</span><br><span class="line">		Stopwatch sw = <span class="keyword">new</span> Stopwatch();</span><br><span class="line">		<span class="built_in">int</span> balanceValue = <span class="number">10000000</span>;</span><br><span class="line">		Member member = <span class="keyword">new</span> Member() &#123; Balance = balanceValue &#125;;</span><br><span class="line">		List&lt;Task&gt; tasks = <span class="keyword">new</span> List&lt;Task&gt;();</span><br><span class="line">		sw.Start();</span><br><span class="line">		<span class="keyword">for</span> (<span class="built_in">int</span> i = <span class="number">0</span>; i &lt; <span class="number">1000000</span>; i++)</span><br><span class="line">		&#123;</span><br><span class="line">			tasks.Add(Task.Run(() =&gt; member.UpdateBalance()));</span><br><span class="line">		&#125;</span><br><span class="line">		Task.WaitAll(tasks.ToArray());</span><br><span class="line">		sw.Stop();</span><br><span class="line">		Console.WriteLine(<span class="string">&quot;Lock Version&quot;</span>);</span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;member remaining balance is <span class="subst">&#123;member.Balance&#125;</span>&quot;</span>);</span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;Exec Time Cost : <span class="subst">&#123;sw.ElapsedMilliseconds&#125;</span>&quot;</span>);</span><br><span class="line"></span><br><span class="line">		tasks.Clear();</span><br><span class="line">		member.Balance = balanceValue;</span><br><span class="line">		sw.Restart();</span><br><span class="line">		<span class="keyword">for</span> (<span class="built_in">int</span> i = <span class="number">0</span>; i &lt; <span class="number">1000000</span>; i++)</span><br><span class="line">		&#123;</span><br><span class="line">			tasks.Add(Task.Run(() =&gt; member.UpdateBalanceByInterlock()));</span><br><span class="line">		&#125;</span><br><span class="line">		Task.WaitAll(tasks.ToArray());</span><br><span class="line">		sw.Stop();</span><br><span class="line">		Console.WriteLine(<span class="string">&quot;InterLocked Version:&quot;</span>);</span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;member remaining balance is <span class="subst">&#123;member.Balance&#125;</span>&quot;</span>);</span><br><span class="line">		Console.WriteLine(<span class="string">$&quot;Exec Time Cost : <span class="subst">&#123;sw.ElapsedMilliseconds&#125;</span>&quot;</span>);</span><br><span class="line"></span><br><span class="line">		Console.ReadKey();</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br><span class="line"></span><br><span class="line"><span class="keyword">public</span> <span class="keyword">class</span> <span class="title">Member</span></span><br><span class="line">&#123;</span><br><span class="line">	<span class="built_in">object</span> _lock = <span class="keyword">new</span> <span class="built_in">object</span>();</span><br><span class="line"></span><br><span class="line">	<span class="keyword">public</span> <span class="built_in">int</span> Balance;</span><br><span class="line"></span><br><span class="line">	<span class="function"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title">UpdateBalance</span>()</span></span><br><span class="line">	&#123;</span><br><span class="line">		<span class="keyword">lock</span> (_lock)</span><br><span class="line">		&#123;</span><br><span class="line">			Balance -= <span class="number">10</span>;</span><br><span class="line">		&#125;</span><br><span class="line">	&#125;</span><br><span class="line"></span><br><span class="line">	<span class="function"><span class="keyword">public</span> <span class="keyword">void</span> <span class="title">UpdateBalanceByInterlock</span>()</span></span><br><span class="line">	&#123;</span><br><span class="line">		<span class="built_in">int</span> val;</span><br><span class="line">		<span class="keyword">do</span></span><br><span class="line">		&#123;</span><br><span class="line">			val = Balance;</span><br><span class="line">		&#125;</span><br><span class="line">		<span class="keyword">while</span> (val != Interlocked.CompareExchange(<span class="keyword">ref</span> Balance, val - <span class="number">10</span>, val));</span><br><span class="line">	&#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
-
-<p>下圖是比較兩者執行時間還有併發計算數值，能發現數值兩個都正確計算出0，但Interlocked執行時間少於lock版本.</p>
-<p><img data-src="https://i.imgur.com/eMjYN6P.png"></p>
-<p>Interlocked效率會比較高是因為block會造成Thread的blocking等待浪費,但Interlocked核心概念是在這段話Atomic<strong>取得資料跟原職比較(如果資料還沒改就把值修改進Memory中)</strong></p>
-<p>所以效率就會比lock好很多</p>
-<h2 id="小結"><a href="#小結" class="headerlink" title="小結"></a>小結</h2><p>在有些情境適合使用Lock(例如許多操作需要有一致的Atomic)就比較適合.</p>
-<p>Interlocked適合用在對於數值的Atomic.</p>
-<p>在多執行緒的世界中要顧慮的點真的很多，稍有不甚就會造成很多錯誤.</p>
-<p>因為多執行緒有許多地方需要注意,不然執行效率會不如單執行緒.</p>
-<p>我慢慢可以理解為什麼Redis,Node.js一開始要使用 single Thread 來運作了…</p>
-<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>： <a href="https://isdaniel.github.io/high-concurrency-atomic-cas-algorithm/">https://isdaniel.github.io/high-concurrency-atomic-cas-algorithm/</a> <br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
-]]></content>
-      <categories>
-        <category>C#</category>
-        <category>atomic</category>
-      </categories>
-      <tags>
-        <tag>C#</tag>
-        <tag>atomic</tag>
       </tags>
   </entry>
   <entry>
@@ -15076,90 +15076,6 @@ using (var channel = connection.CreateModel())
       </tags>
   </entry>
   <entry>
-    <title>Understand TLS/SSL networking flow</title>
-    <url>/tls-ssl/</url>
-    <content><![CDATA[<h2 id="Foreword"><a href="#Foreword" class="headerlink" title="Foreword"></a>Foreword</h2><p>TLS (Transport Layer Security) is a cryptographic protocol that provides secure communication over a network, commonly used to secure HTTP traffic (i.e., HTTPS). Here’s a high-level overview of the TLS workflow, which includes handshake and data transfer phases.</p>
-<p>After TCP handshake, it will execute TLS handshake if client require.</p>
-<p>Below image is my experiment TLS (TLS 1.2) workflow from PostgreSQL server, Red-frame represent TCP 3 handshake, and yellow-frame represent TLS handshake.</p>
-<p><img data-src="/images/tls-ssl/2024-11-11_15h17_11.png" alt="img"></p>
-<p>In the beginning, client will send a request to require sslmode connection (SSL&#x2F;TLS), if server support it will reply (‘S’).</p>
-<p><img data-src="/images/tls-ssl/2024-11-11_17h48_32.png" alt="img"></p>
-<p>Eventually, processing below steps to do TLS handshake.</p>
-<ol>
-<li>ClientHello → 2. ServerHello → 3. Server Certificate → 4. ServerHelloDone → 5. Client Key Exchange</li>
-</ol>
-<h3 id="TLS-work-flow"><a href="#TLS-work-flow" class="headerlink" title="TLS work-flow"></a>TLS work-flow</h3><ol>
-<li>Client Hello:<ul>
-<li>The TLS version the client supports.</li>
-<li>A list of cipher suites (encryption algorithms) it supports.</li>
-<li>A random number (used later for generating encryption keys).</li>
-</ul>
-</li>
-<li>Server Hello:<ul>
-<li>The TLS version and cipher suite that it chose based on the client’s list.</li>
-<li>A random number (used later for generating encryption keys).</li>
-</ul>
-</li>
-<li>Server Certificate and Optional Server Key Exchange: The server sends its digital certificate to the client to prove its identity. This certificate includes the server’s public key and is typically signed by a trusted Certificate Authority (CA).<ul>
-<li>Checking its expiration date.</li>
-<li>Ensuring that the certificate is signed by a CA trusted by the client’s operating system or browser.</li>
-</ul>
-</li>
-<li>Server Hello Done : The server sends a ServerHelloDone message, indicating it has finished its part of the handshake.</li>
-<li>Client Key Exchange<ul>
-<li>The client generates a pre-master secret (a random value used for encryption key generation) and encrypts it with the server’s public key (from the server’s certificate).</li>
-<li>This encrypted pre-master secret is sent to the server. Only the server, with its private key, can decrypt this secret.<br><img data-src="/images/tls-ssl/2024-11-11_18h53_01.png" alt="img"></li>
-</ul>
-</li>
-<li>Generating Session Keys: Both the client and server now have enough information (random numbers and the pre-master secret) to generate session keys.<ul>
-<li>Symmetric encryption of the data sent over the connection.</li>
-<li>Message integrity to ensure data is not tampered with.</li>
-</ul>
-</li>
-</ol>
-<p>Above items, I pointed out in below snapshot workflow.</p>
-<p><img data-src="/images/tls-ssl/2024-11-11_18h47_35.png" alt="img"></p>
-<h2 id="Certificate-File"><a href="#Certificate-File" class="headerlink" title="Certificate File"></a>Certificate File</h2><p>A certificate file is an important part within TLS workflow, that for doing Client Key Exchange, and client will encrypt data via public key (server side can decrypt by private key).</p>
-<p>Certificate file contains several important pieces of information:</p>
-<ul>
-<li>Public Key: The certificate includes the public key of the entity being certified (e.g., a server or individual). This key can be used to encrypt data or verify signatures.</li>
-<li>Subject Information: Identifying information about the certificate holder, such as:<ul>
-<li>Common Name (CN) – often the domain name for websites.</li>
-<li>Organization (O), Organizational Unit (OU).</li>
-<li>Country (C).</li>
-</ul>
-</li>
-<li>Issuer Information: Identifying information about the Certificate Authority (CA) that issued the certificate.</li>
-<li>Validity Period: The start and end dates defining the period during which the certificate is valid.</li>
-<li>Digital Signature: A cryptographic signature from the CA, which verifies the certificate’s authenticity.</li>
-<li>Certificate Serial Number: A unique identifier for the certificate issued by the CA.</li>
-</ul>
-<h3 id="Certificate-Root-Certificate-file"><a href="#Certificate-Root-Certificate-file" class="headerlink" title="Certificate &amp; Root Certificate file"></a>Certificate &amp; Root Certificate file</h3><ul>
-<li>Root Certificate file: A root certificate is the top-level certificate in a certificate chain and serves as the foundation of trust for all other certificates within the hierarchy.<ul>
-<li>Lifespan: Root certificates are used to issue intermediate certificates, which in turn issue end-entity certificates. This hierarchy enhances security by limiting direct exposure of the root certificate.</li>
-</ul>
-</li>
-<li>Certificate file: This type of certificate is used to verify the identity of an entity, like a website, individual, or organization, and is typically issued by an intermediate certificate, not directly by the root.<ul>
-<li>Lifespan:They usually have shorter lifespans (often 1-2 years) to enhance security through periodic renewal and revocation if compromised.</li>
-</ul>
-</li>
-</ul>
-<p>Certificate file would be verified whether valid by Root certificate, and OS machine would install Root certificate file when we setup our machine.</p>
-<blockquote>
-<p>The root certificate is the trust anchor, while end-entity certificates rely on this anchor for trust. This hierarchy allows a scalable, secure infrastructure where trust flows from the root certificate down to the individual end-entity certificates.</p>
-</blockquote>
-<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>： <a href="https://isdaniel.github.io/tls-ssl/">https://isdaniel.github.io/tls-ssl/</a> <br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
-]]></content>
-      <categories>
-        <category>ssl</category>
-        <category>tls</category>
-      </categories>
-      <tags>
-        <tag>ssl</tag>
-        <tag>tls</tag>
-      </tags>
-  </entry>
-  <entry>
     <title>多執行緒系統中不得不知-volatile</title>
     <url>/volatile-introduce/</url>
     <content><![CDATA[<h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>假如你寫過多執行緒系統一定會看過<code>volatile</code>，但你對他的了解有多少？</p>
@@ -15273,6 +15189,90 @@ using (var channel = connection.CreateModel())
       <tags>
         <tag>C#</tag>
         <tag>volatile</tag>
+      </tags>
+  </entry>
+  <entry>
+    <title>Understand TLS/SSL networking flow</title>
+    <url>/tls-ssl/</url>
+    <content><![CDATA[<h2 id="Foreword"><a href="#Foreword" class="headerlink" title="Foreword"></a>Foreword</h2><p>TLS (Transport Layer Security) is a cryptographic protocol that provides secure communication over a network, commonly used to secure HTTP traffic (i.e., HTTPS). Here’s a high-level overview of the TLS workflow, which includes handshake and data transfer phases.</p>
+<p>After TCP handshake, it will execute TLS handshake if client require.</p>
+<p>Below image is my experiment TLS (TLS 1.2) workflow from PostgreSQL server, Red-frame represent TCP 3 handshake, and yellow-frame represent TLS handshake.</p>
+<p><img data-src="/images/tls-ssl/2024-11-11_15h17_11.png" alt="img"></p>
+<p>In the beginning, client will send a request to require sslmode connection (SSL&#x2F;TLS), if server support it will reply (‘S’).</p>
+<p><img data-src="/images/tls-ssl/2024-11-11_17h48_32.png" alt="img"></p>
+<p>Eventually, processing below steps to do TLS handshake.</p>
+<ol>
+<li>ClientHello → 2. ServerHello → 3. Server Certificate → 4. ServerHelloDone → 5. Client Key Exchange</li>
+</ol>
+<h3 id="TLS-work-flow"><a href="#TLS-work-flow" class="headerlink" title="TLS work-flow"></a>TLS work-flow</h3><ol>
+<li>Client Hello:<ul>
+<li>The TLS version the client supports.</li>
+<li>A list of cipher suites (encryption algorithms) it supports.</li>
+<li>A random number (used later for generating encryption keys).</li>
+</ul>
+</li>
+<li>Server Hello:<ul>
+<li>The TLS version and cipher suite that it chose based on the client’s list.</li>
+<li>A random number (used later for generating encryption keys).</li>
+</ul>
+</li>
+<li>Server Certificate and Optional Server Key Exchange: The server sends its digital certificate to the client to prove its identity. This certificate includes the server’s public key and is typically signed by a trusted Certificate Authority (CA).<ul>
+<li>Checking its expiration date.</li>
+<li>Ensuring that the certificate is signed by a CA trusted by the client’s operating system or browser.</li>
+</ul>
+</li>
+<li>Server Hello Done : The server sends a ServerHelloDone message, indicating it has finished its part of the handshake.</li>
+<li>Client Key Exchange<ul>
+<li>The client generates a pre-master secret (a random value used for encryption key generation) and encrypts it with the server’s public key (from the server’s certificate).</li>
+<li>This encrypted pre-master secret is sent to the server. Only the server, with its private key, can decrypt this secret.<br><img data-src="/images/tls-ssl/2024-11-11_18h53_01.png" alt="img"></li>
+</ul>
+</li>
+<li>Generating Session Keys: Both the client and server now have enough information (random numbers and the pre-master secret) to generate session keys.<ul>
+<li>Symmetric encryption of the data sent over the connection.</li>
+<li>Message integrity to ensure data is not tampered with.</li>
+</ul>
+</li>
+</ol>
+<p>Above items, I pointed out in below snapshot workflow.</p>
+<p><img data-src="/images/tls-ssl/2024-11-11_18h47_35.png" alt="img"></p>
+<h2 id="Certificate-File"><a href="#Certificate-File" class="headerlink" title="Certificate File"></a>Certificate File</h2><p>A certificate file is an important part within TLS workflow, that for doing Client Key Exchange, and client will encrypt data via public key (server side can decrypt by private key).</p>
+<p>Certificate file contains several important pieces of information:</p>
+<ul>
+<li>Public Key: The certificate includes the public key of the entity being certified (e.g., a server or individual). This key can be used to encrypt data or verify signatures.</li>
+<li>Subject Information: Identifying information about the certificate holder, such as:<ul>
+<li>Common Name (CN) – often the domain name for websites.</li>
+<li>Organization (O), Organizational Unit (OU).</li>
+<li>Country (C).</li>
+</ul>
+</li>
+<li>Issuer Information: Identifying information about the Certificate Authority (CA) that issued the certificate.</li>
+<li>Validity Period: The start and end dates defining the period during which the certificate is valid.</li>
+<li>Digital Signature: A cryptographic signature from the CA, which verifies the certificate’s authenticity.</li>
+<li>Certificate Serial Number: A unique identifier for the certificate issued by the CA.</li>
+</ul>
+<h3 id="Certificate-Root-Certificate-file"><a href="#Certificate-Root-Certificate-file" class="headerlink" title="Certificate &amp; Root Certificate file"></a>Certificate &amp; Root Certificate file</h3><ul>
+<li>Root Certificate file: A root certificate is the top-level certificate in a certificate chain and serves as the foundation of trust for all other certificates within the hierarchy.<ul>
+<li>Lifespan: Root certificates are used to issue intermediate certificates, which in turn issue end-entity certificates. This hierarchy enhances security by limiting direct exposure of the root certificate.</li>
+</ul>
+</li>
+<li>Certificate file: This type of certificate is used to verify the identity of an entity, like a website, individual, or organization, and is typically issued by an intermediate certificate, not directly by the root.<ul>
+<li>Lifespan:They usually have shorter lifespans (often 1-2 years) to enhance security through periodic renewal and revocation if compromised.</li>
+</ul>
+</li>
+</ul>
+<p>Certificate file would be verified whether valid by Root certificate, and OS machine would install Root certificate file when we setup our machine.</p>
+<blockquote>
+<p>The root certificate is the trust anchor, while end-entity certificates rely on this anchor for trust. This hierarchy allows a scalable, secure infrastructure where trust flows from the root certificate down to the individual end-entity certificates.</p>
+</blockquote>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>： <a href="https://isdaniel.github.io/tls-ssl/">https://isdaniel.github.io/tls-ssl/</a> <br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+]]></content>
+      <categories>
+        <category>ssl</category>
+        <category>tls</category>
+      </categories>
+      <tags>
+        <tag>ssl</tag>
+        <tag>tls</tag>
       </tags>
   </entry>
   <entry>
