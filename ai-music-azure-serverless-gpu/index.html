@@ -1,0 +1,766 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="在 Azure 上用 serverless GPU 跑開源音樂模型 ACE-Step，搭配 Azure Functions 與 GitHub Pages，做出可輸入想法或自寫歌詞的 AI 作曲網站，並分享實測數據與踩坑">
+<meta property="og:type" content="article">
+<meta property="og:title" content="用 Azure 打造 AI 作曲網站：輸入想法或自己的歌詞，十幾分鐘後得到一首完整的歌">
+<meta property="og:url" content="https://isdaniel.github.io/ai-music-azure-serverless-gpu/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="在 Azure 上用 serverless GPU 跑開源音樂模型 ACE-Step，搭配 Azure Functions 與 GitHub Pages，做出可輸入想法或自寫歌詞的 AI 作曲網站，並分享實測數據與踩坑">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/default-og-image.png">
+<meta property="article:published_time" content="2026-12-09T12:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-09T12:00:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="AI">
+<meta property="article:tag" content="Azure">
+<meta property="article:tag" content="Music-Generation">
+<meta property="article:tag" content="Python">
+<meta property="article:tag" content="Serverless">
+<meta property="article:tag" content="SystemDesign">
+<meta property="article:tag" content="Terraform">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/default-og-image.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/ai-music-azure-serverless-gpu/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+  <title>用 Azure 打造 AI 作曲網站：輸入想法或自己的歌詞，十幾分鐘後得到一首完整的歌 | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="Azure,AI-Music,ACE-Step,Container-Apps-Job,Serverless-GPU,Azure-Functions,Flex-Consumption,Terraform,Azure-OpenAI,GitHub-Pages,idempotency,FLAC">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/ai-music-azure-serverless-gpu/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/ai-music-azure-serverless-gpu/"},"headline":"用 Azure 打造 AI 作曲網站：輸入想法或自己的歌詞，十幾分鐘後得到一首完整的歌","description":"在 Azure 上用 serverless GPU 跑開源音樂模型 ACE-Step，搭配 Azure Functions 與 GitHub Pages，做出可輸入想法或自寫歌詞的 AI 作曲網站，並分享實測數據與踩坑","datePublished":"2026-12-09T12:00:00.000Z","dateModified":"2026-12-09T12:00:00.000Z","wordCount":1293,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/ai-music-azure-serverless-gpu/","inLanguage":"zh-Hant-TW","articleSection":"Azure","keywords":"Azure,AI-Music,ACE-Step,Container-Apps-Job,Serverless-GPU,Azure-Functions,Flex-Consumption,Terraform,Azure-OpenAI,GitHub-Pages,idempotency,FLAC"},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"Azure","item":"https://isdaniel.github.io/categories/Azure/"},{"@type":"ListItem","position":3,"name":"AI","item":"https://isdaniel.github.io/categories/Azure/AI/"},{"@type":"ListItem","position":4,"name":"用 Azure 打造 AI 作曲網站：輸入想法或自己的歌詞，十幾分鐘後得到一首完整的歌","item":"https://isdaniel.github.io/ai-music-azure-serverless-gpu/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">161</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">80</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">136</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          用 Azure 打造 AI 作曲網站：輸入想法或自己的歌詞，十幾分鐘後得到一首完整的歌
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-09 20:00:00" datetime="2026-12-09T20:00:00+08:00">2026-12-09</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/Azure/" rel="index"><span>Azure</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/Azure/AI/" rel="index"><span>AI</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/ai-music-azure-serverless-gpu/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="ai-music-azure-serverless-gpu/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>2k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>2 分鐘</span>
+            </span>
+            <div class="post-description">在 Azure 上用 serverless GPU 跑開源音樂模型 ACE-Step，搭配 Azure Functions 與 GitHub Pages，做出可輸入想法或自寫歌詞的 AI 作曲網站，並分享實測數據與踩坑</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>這篇介紹我做的一個小專案：在網頁上輸入一個想法（例如「下雨天，一個人慢慢走回家」），選曲風、情緒、人聲與長度，系統就產生一首<strong>有人聲、有伴奏、有歌詞的完整歌曲</strong>。如果你已經有歌詞，也可以貼上自己的詞，AI 會照你的詞演唱，不會改任何一個字。</p>
+<p>試用網站：<a href="https://isdaniel.github.io/ai-music-azure/web/">https://isdaniel.github.io/ai-music-azure/web/</a></p>
+<p>整個系統跑在 Azure 上，前端是免費的 GitHub Pages，後端是用多少算多少的雲端服務：<strong>沒有人在產歌時，GPU 這一項不會產生費用</strong>。。</p>
+<p>想測試或交流？文末有聯絡方式。</p>
+<p>這是一首 AI 產生的音樂: <a href="https://isdaniel.github.io/ai-music-azure/web/#99b5cc97f2cb913d69ca9c21af5d2a2d">https://isdaniel.github.io/ai-music-azure/web/#99b5cc97f2cb913d69ca9c21af5d2a2d</a></p>
+<hr>
+<h2 id="一、你可以做什麼"><a href="#一、你可以做什麼" class="headerlink" title="一、你可以做什麼"></a>一、你可以做什麼</h2><table>
+<thead>
+<tr>
+<th>功能</th>
+<th>說明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>一句話作曲</td>
+<td>輸入想法，由 AI 寫詞並作曲</td>
+</tr>
+<tr>
+<td>自己寫詞</td>
+<td>貼上自己的歌詞，AI 只負責譜曲與演唱</td>
+</tr>
+<tr>
+<td>曲風與情緒</td>
+<td>流行、搖滾、民謠、抒情、Lo-fi、爵士、電子、嘻哈等；輕柔、振奮、浪漫、壯闊等情緒可複選</td>
+</tr>
+<tr>
+<td>人聲</td>
+<td>女聲、男聲或純音樂</td>
+</tr>
+<tr>
+<td>語言</td>
+<td>中文、英文、日文、韓文、西班牙文等</td>
+</tr>
+<tr>
+<td>長度</td>
+<td>1 到 4 分鐘</td>
+</tr>
+<tr>
+<td>速度</td>
+<td>可指定 BPM，或交給 AI 決定</td>
+</tr>
+<tr>
+<td>音檔格式</td>
+<td>MP3（有損、檔案小）、FLAC（無損、壓縮）、WAV（無損、未壓縮）</td>
+</tr>
+</tbody></table>
+<ul>
+<li><strong>自寫詞不被改字。</strong> 你可以勾選「讓 AI 幫我加上段落標籤」（<code>[Verse]</code>、<code>[Chorus]</code> 這類標記，幫助模型理解歌曲結構）。AI 只被允許插入標籤行；伺服器會把結果和你的原文逐字比對，只要有任何一個字不同，就丟掉 AI 的版本，用你的原文。</li>
+<li><strong>歌詞寫作說明。</strong> 網頁上有範本、完整範例（約 4 分鐘、26 行），以及一頁獨立的寫詞指南，說明一行大約對應多久的演唱、怎麼寫比較好唱。</li>
+<li><strong>歌曲要有結尾。</strong> 太短的歌詞容易讓歌曲在奇怪的地方結束，所以網頁會提醒你補上 <code>[Outro]</code> 段。</li>
+<li><strong>無損輸出。</strong> 需要剪輯或後製時，可以選 FLAC 或 WAV，而不是只有壓縮過的 MP3。</li>
+</ul>
+<hr>
+<h2 id="二、系統架構"><a href="#二、系統架構" class="headerlink" title="二、系統架構"></a>二、系統架構</h2><figure class="highlight coq"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line">瀏覽器（GitHub Pages，純靜態網頁）</span><br><span class="line">   │</span><br><span class="line">   ▼</span><br><span class="line">Azure <span class="keyword">Function</span>（公開的 API：建立歌曲、查狀態、取音檔）</span><br><span class="line">   ├─ Azure OpenAI：把想法整理成歌詞與曲風描述</span><br><span class="line">   └─ 啟動 GPU 工作（Azure Container Apps Job）</span><br><span class="line">            └─ ACE-<span class="keyword">Step</span> <span class="number">1.5</span> 音樂生成模型，跑在 serverless T4 GPU 上</span><br><span class="line">   │</span><br><span class="line">   ▼</span><br><span class="line">Azure Storage（私有，歌曲與狀態都存在這裡）</span><br></pre></td></tr></table></figure>
+
+<p>幾個設計決定：</p>
+<ol>
+<li><strong>GPU 只在需要時才開。</strong> 每首歌是一次獨立的 GPU 工作，做完就釋放。</li>
+<li><strong>整個環境用 Terraform 建立。</strong> 一個 <code>terraform apply</code> 建好，一個 <code>terraform destroy</code> 清掉，不會留下忘記關的資源。</li>
+<li><strong>前端不需要伺服器。</strong> 網頁是純靜態檔案，放在 GitHub Pages。</li>
+<li><strong>Azure 目前沒有音樂生成模型。</strong> 我查過 Azure 的模型目錄，音訊類模型都是語音（轉文字、文字轉語音）。所以音樂模型是我自己放進容器裡跑的開源模型 ACE-Step。</li>
+</ol>
+<hr>
+<h2 id="三、品質與等待時間"><a href="#三、品質與等待時間" class="headerlink" title="三、品質與等待時間"></a>三、品質與等待時間</h2><h3 id="音檔格式實測（同一首-60-秒歌，48-kHz、16-位元、立體聲）"><a href="#音檔格式實測（同一首-60-秒歌，48-kHz、16-位元、立體聲）" class="headerlink" title="音檔格式實測（同一首 60 秒歌，48 kHz、16 位元、立體聲）"></a>音檔格式實測（同一首 60 秒歌，48 kHz、16 位元、立體聲）</h3><table>
+<thead>
+<tr>
+<th>格式</th>
+<th align="right">檔案大小</th>
+<th align="right">4 分鐘估計</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>MP3（有損，192 kbps）</td>
+<td align="right">約 1.4 MB</td>
+<td align="right">約 5.5 MB</td>
+</tr>
+<tr>
+<td>FLAC（無損）</td>
+<td align="right">約 4.9 MB</td>
+<td align="right">約 20 MB</td>
+</tr>
+<tr>
+<td>WAV（無損）</td>
+<td align="right">約 11.5 MB</td>
+<td align="right">約 46 MB</td>
+</tr>
+</tbody></table>
+<p>4 分鐘的大小是由 60 秒外推的，沒有逐一實測。</p>
+<h2 id="五、目前的限制"><a href="#五、目前的限制" class="headerlink" title="五、目前的限制"></a>五、目前的限制</h2><ul>
+<li>目前是<strong>邀請碼制</strong>的測試版，每個邀請碼有每日點數（1 點等於 1 分鐘的音樂），不是公開開放使用。</li>
+<li>音樂是 AI 產生的，品質有隨機性，請勿用於侵權或誤導用途。自寫歌詞需要勾選聲明：歌詞是你自己寫的，或你有權使用。</li>
+</ul>
+<h2 id="結論"><a href="#結論" class="headerlink" title="結論"></a>結論</h2><p>這個專案想驗證的是：<strong>不用自己養 GPU 主機，也能提供「輸入想法，得到一首歌」的服務</strong>。serverless GPU 讓成本跟使用量成正比，Terraform 讓整個環境可以一鍵重建，GitHub Pages 讓前端零成本。</p>
+<p>真正花時間的不是串接模型，而是那些「讓它可靠」的細節：重試不重複扣款、失敗能退點、部署不中斷、估計時間要準、輸出檔案要正確。</p>
+<p>如果你正在評估「在 Azure 上跑開源 AI 模型，只在用到時才付 GPU 費用」這種做法，這個專案是一個完整、可重現的範例。</p>
+<h2 id="想試試看嗎？"><a href="#想試試看嗎？" class="headerlink" title="想試試看嗎？"></a>想試試看嗎？</h2><ul>
+<li><strong>試用網站：</strong> <a href="https://isdaniel.github.io/ai-music-azure/web/">https://isdaniel.github.io/ai-music-azure/web/</a></li>
+<li><strong>需要邀請碼才能產生歌曲。</strong> 想測試，或想了解實作細節、討論架構，歡迎聯繫我。</li>
+<li><strong>聯絡方式：</strong> 在 GitHub 上找 <a target="_blank" rel="noopener" href="https://github.com/isdaniel">isdaniel</a>，開 Issue 或發訊息都可以。</li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>： <a href="https://isdaniel.github.io/ai-music-azure-serverless-gpu/">https://isdaniel.github.io/ai-music-azure-serverless-gpu/</a> <br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/mcp-server-weather/" rel="bookmark">使用 Model Context Protocol 以 Weather MCP Server 為例</a></div>
+        <div class="popular-posts-excerpt"><p>以 Weather MCP Server 為例，介紹 Model Context Protocol (MCP) 協定如何讓 AI 模型、插件與服務以統一格式交換資料與指令，從零建立一個 MCP Server</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgtuner-mcp-ai-powered-postgresql-performance/" rel="bookmark">AI-Powered PostgreSQL Performance Tuning with MCP - Introducing pgtuner_mcp</a></div>
+        <div class="popular-posts-excerpt"><p>pgtuner_mcp is an MCP server for AI-driven PostgreSQL performance analysis, tuning advice, and health checks from your development workflow</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/mq-worker-system/" rel="bookmark">高併發系統系列-非同步 MQ-WorkerPool 架構 Poc</a></div>
+        <div class="popular-posts-excerpt"><p>高併發系統架構實戰：使用 RabbitMQ 搭配 Worker Pool 提升系統吞吐量，支援 ThreadPool 與 ProcessPool 兩種模式，包含 Docker Compose 與 K8s 部署方案，打造高效能非同步處理架構</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgrx-calling-convention-deep-dive/" rel="bookmark">深入 pgrx 呼叫慣例：一個 Rust 值如何進出 PostgreSQL</a></div>
+        <div class="popular-posts-excerpt"><p>用一個最簡單的 #[pg_extern] 函式當主角，追到 pgrx 最底層的 ABI trait，把 Rust 型別與 PostgreSQL Datum 之間的完整轉換機制講清楚。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgrx-postgresql-extension-mechanism-deep-dive/" rel="bookmark">深入 pgrx 機制：用 Rust 撰寫 PostgreSQL Extension 的底層原理與實戰</a></div>
+        <div class="popular-posts-excerpt"><p>從零開始拆解 pgrx 如何讓 Rust 與 C 寫的 PostgreSQL 完美互通,並以 timescale-extension-utils-rs 為例,帶初學者了解 pg_fn!、pg_agg!、Datum 轉換、MemoryContext 與 longjmp 處理的完整機制</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-varlena-toast-deep-dive/" rel="bookmark">深入 PostgreSQL 變長度資料儲存：Varlena 與 TOAST 機制完整解析</a></div>
+        <div class="popular-posts-excerpt"><p>從 Varlena 三種 header 格式到 TOAST 切塊、compression、B-Tree 索引、storage strategy 與 detoast 流程,完整拆解 PostgreSQL 如何優雅地塞下 1GB 大欄位</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/sqlite-wal-parser-verification-notes/" rel="bookmark">寫一個 SQLite WAL Parser</a></div>
+        <div class="popular-posts-excerpt"><p>把 SQLite -wal 檔正確解析成 frame 與 commit 邊界的驗證記錄，並揭露官方文件在 salt、checksum、checkpoint 時機等關鍵處的錯誤</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/Azure/" rel="tag"># Azure</a>
+              <a href="/tags/AI/" rel="tag"># AI</a>
+              <a href="/tags/Music-Generation/" rel="tag"># Music-Generation</a>
+              <a href="/tags/Terraform/" rel="tag"># Terraform</a>
+              <a href="/tags/Serverless/" rel="tag"># Serverless</a>
+              <a href="/tags/Python/" rel="tag"># Python</a>
+              <a href="/tags/SystemDesign/" rel="tag"># SystemDesign</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/sqlite-wal-parser-verification-notes/" rel="prev" title="寫一個 SQLite WAL Parser">
+      <i class="fa fa-chevron-left"></i> 寫一個 SQLite WAL Parser
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80"><span class="nav-number">1.</span> <span class="nav-text">前言</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81%E4%BD%A0%E5%8F%AF%E4%BB%A5%E5%81%9A%E4%BB%80%E9%BA%BC"><span class="nav-number">2.</span> <span class="nav-text">一、你可以做什麼</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81%E7%B3%BB%E7%B5%B1%E6%9E%B6%E6%A7%8B"><span class="nav-number">3.</span> <span class="nav-text">二、系統架構</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81%E5%93%81%E8%B3%AA%E8%88%87%E7%AD%89%E5%BE%85%E6%99%82%E9%96%93"><span class="nav-number">4.</span> <span class="nav-text">三、品質與等待時間</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#%E9%9F%B3%E6%AA%94%E6%A0%BC%E5%BC%8F%E5%AF%A6%E6%B8%AC%EF%BC%88%E5%90%8C%E4%B8%80%E9%A6%96-60-%E7%A7%92%E6%AD%8C%EF%BC%8C48-kHz%E3%80%8116-%E4%BD%8D%E5%85%83%E3%80%81%E7%AB%8B%E9%AB%94%E8%81%B2%EF%BC%89"><span class="nav-number">4.1.</span> <span class="nav-text">音檔格式實測（同一首 60 秒歌，48 kHz、16 位元、立體聲）</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E7%9B%AE%E5%89%8D%E7%9A%84%E9%99%90%E5%88%B6"><span class="nav-number">5.</span> <span class="nav-text">五、目前的限制</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E7%B5%90%E8%AB%96"><span class="nav-number">6.</span> <span class="nav-text">結論</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E6%83%B3%E8%A9%A6%E8%A9%A6%E7%9C%8B%E5%97%8E%EF%BC%9F"><span class="nav-number">7.</span> <span class="nav-text">想試試看嗎？</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">136</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">80</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">161</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">735k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">11:08</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/ai-music-azure-serverless-gpu/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/ai-music-azure-serverless-gpu/";
+    this.page.identifier = "ai-music-azure-serverless-gpu/";
+    this.page.title = "用 Azure 打造 AI 作曲網站：輸入想法或自己的歌詞，十幾分鐘後得到一首完整的歌";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
