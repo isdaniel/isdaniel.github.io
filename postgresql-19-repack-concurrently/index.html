@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="PostgreSQL 19 新增 REPACK 指令，REPACK (CONCURRENTLY) 大部分時間不擋讀寫、只在最後換檔時短暫拿獨佔鎖，即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。本文對照舊工具、整理 REPACK 的原理、限制、驗證 SQL 與升級檢查清單；耗時與 WAL 量等數字待實測回填。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-19-repack-concurrently/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="PostgreSQL 19 新增 REPACK 指令，REPACK (CONCURRENTLY) 大部分時間不擋讀寫、只在最後換檔時短暫拿獨佔鎖，即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。本文對照舊工具、整理 REPACK 的原理、限制、驗證 SQL 與升級檢查清單；耗時與 WAL 量等數字待實測回填。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/default-og-image.png">
+<meta property="article:published_time" content="2026-12-19T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-19T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="PostgreSQL-19">
+<meta property="article:tag" content="REPACK">
+<meta property="article:tag" content="Vacuum">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/default-og-image.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-19-repack-concurrently/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+  <title>PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？ | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL 19,REPACK,REPACK CONCURRENTLY,VACUUM FULL,table bloat,pg_repack,膨脹回收">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-19-repack-concurrently/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-19-repack-concurrently/"},"headline":"PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？","description":"PostgreSQL 19 新增 REPACK 指令，REPACK (CONCURRENTLY) 大部分時間不擋讀寫、只在最後換檔時短暫拿獨佔鎖，即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。本文對照舊工具、整理 REPACK 的原理、限制、驗證 SQL 與升級檢查清單；耗時與 WAL 量等數字待實測回填。","datePublished":"2026-12-19T01:16:00.000Z","dateModified":"2026-12-19T01:16:00.000Z","wordCount":1862,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-19-repack-concurrently/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL 19,REPACK,REPACK CONCURRENTLY,VACUUM FULL,table bloat,pg_repack,膨脹回收"},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Vacuum","item":"https://isdaniel.github.io/categories/PostgreSQL/Vacuum/"},{"@type":"ListItem","position":4,"name":"PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？","item":"https://isdaniel.github.io/postgresql-19-repack-concurrently/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">163</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">80</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">137</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-19 09:16:00" datetime="2026-12-19T09:16:00+08:00">2026-12-19</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Vacuum/" rel="index"><span>Vacuum</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-19-repack-concurrently/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-19-repack-concurrently/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>3.8k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>3 分鐘</span>
+            </span>
+            <div class="post-description">PostgreSQL 19 新增 REPACK 指令，REPACK (CONCURRENTLY) 大部分時間不擋讀寫、只在最後換檔時短暫拿獨佔鎖，即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。本文對照舊工具、整理 REPACK 的原理、限制、驗證 SQL 與升級檢查清單；耗時與 WAL 量等數字待實測回填。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <h2 id="前言"><a href="#前言" class="headerlink" title="前言"></a>前言</h2><p>PostgreSQL 用久了，一定會遇到表膨脹（bloat）：資料刪了、更新了，表檔案卻沒有變小。</p>
+<p>以前要把空間真正還給作業系統，只有兩條路：<code>VACUUM FULL</code> 或 <code>CLUSTER</code>，兩者都要拿 <code>ACCESS EXCLUSIVE</code> 鎖，等於停機。社群的解法是外部擴充 <code>pg_repack</code>，好用，但要另外安裝、還要建觸發器。</p>
+<p>PostgreSQL 19（2026-11-19 釋出）把這件事做進核心：新增 <code>REPACK</code> 指令，其中 <code>REPACK (CONCURRENTLY)</code> 大部分時間不擋讀寫、只在最後換檔時短暫拿 <code>ACCESS EXCLUSIVE</code> 鎖，即可重寫整張表、回收膨脹。</p>
+<p>這篇把膨脹的來龍去脈、舊工具對照、REPACK 語法與限制整理清楚，並附上可直接跑的驗證 SQL。耗時、WAL 量等實測數字留待 PG19 環境跑完後回填，本文先把方法與判讀方式寫好。官方文件見 <a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/19/sql-repack.html">PostgreSQL 19 REPACK</a>。</p>
+<h2 id="膨脹怎麼來"><a href="#膨脹怎麼來" class="headerlink" title="膨脹怎麼來"></a>膨脹怎麼來</h2><p>PostgreSQL 的 MVCC 讓 UPDATE 和 DELETE 不會立刻刪掉舊版本，而是留下 dead tuple，等待 vacuum 回收。回收細節我在 <a href="/postgresql-autovacuum/">Postgresql AutoVacuum 介紹</a> 和 <a href="/postgresql-hotupdate-vacuum/">PostgreSQL HOT Update 與 VACUUM</a> 寫過，這裡只抓結論：</p>
+<ul>
+<li>一般 <code>VACUUM</code> 把 dead tuple 的空間標記為可重用，但<strong>不把空間還給作業系統</strong>，表檔案大小不變。</li>
+<li>如果表曾經大量刪除或更新，檔案裡可能一半是空洞，之後的循序掃描、備份、快取效率全部跟著付代價。</li>
+<li>這種「檔案比實際資料大很多」的狀態就是膨脹，需要重寫整張表才能回收。</li>
+</ul>
+<h2 id="舊工具對照"><a href="#舊工具對照" class="headerlink" title="舊工具對照"></a>舊工具對照</h2><table>
+<thead>
+<tr>
+<th>工具</th>
+<th>還空間給 OS</th>
+<th>鎖</th>
+<th>備註</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>VACUUM</code></td>
+<td>否</td>
+<td>不鎖讀寫</td>
+<td>日常維護，autovacuum 自動跑</td>
+</tr>
+<tr>
+<td><code>VACUUM FULL</code></td>
+<td>是</td>
+<td><code>ACCESS EXCLUSIVE</code>，全程停機</td>
+<td>重寫整表，期間不能讀寫</td>
+</tr>
+<tr>
+<td><code>CLUSTER</code></td>
+<td>是</td>
+<td><code>ACCESS EXCLUSIVE</code>，全程停機</td>
+<td>重寫並依索引重排</td>
+</tr>
+<tr>
+<td><code>pg_repack</code>（擴充）</td>
+<td>是</td>
+<td>短暫鎖</td>
+<td>影子表 + 觸發器同步，需另行安裝</td>
+</tr>
+<tr>
+<td><code>REPACK</code>（PG19）</td>
+<td>是</td>
+<td>依模式而定</td>
+<td>核心內建</td>
+</tr>
+<tr>
+<td><code>REPACK (CONCURRENTLY)</code>（PG19）</td>
+<td>是</td>
+<td>大部分時間不擋讀寫，最後換檔短暫獨佔鎖</td>
+<td>併發模式，限制見下節</td>
+</tr>
+</tbody></table>
+<h2 id="REPACK-語法與限制"><a href="#REPACK-語法與限制" class="headerlink" title="REPACK 語法與限制"></a>REPACK 語法與限制</h2><p>基本用法：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 一般模式（會鎖表，行為接近 VACUUM FULL）</span></span><br><span class="line">REPACK repack_demo;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 併發模式（不中斷讀寫）</span></span><br><span class="line">REPACK (CONCURRENTLY) repack_demo;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 依索引重排（取代 CLUSTER 的用法）</span></span><br><span class="line">REPACK repack_demo <span class="keyword">USING</span> INDEX repack_demo_pkey;</span><br></pre></td></tr></table></figure>
+
+<p>使用前要知道的限制（依官方 <code>sql-repack</code> 文件）：</p>
+<ul>
+<li><strong>必須有主鍵或 index-based replica identity</strong>，否則 <code>CONCURRENTLY</code> 直接報錯。它靠邏輯解碼（logical decoding）追蹤重寫期間的並發變更，需要能定位每一列；deferrable 主鍵也不行，<code>REPLICA IDENTITY NOTHING</code> 也不行。順帶一提，這代表用 <code>CREATE TABLE AS</code> 建的無主鍵表跑不了併發模式，實測時要特別注意（下節的 SQL 已避開這個坑）。</li>
+<li>分割表（父表；個別 partition 可以）、<code>UNLOGGED</code> 表、暫存表、materialized view、系統目錄與 TOAST 表不能用 <code>CONCURRENTLY</code>；也不能在 transaction block 裡執行。</li>
+<li>不是完全無鎖：主體用 <code>SHARE UPDATE EXCLUSIVE</code> 鎖不擋讀寫，但最後換表與索引檔案時仍要短暫拿 <code>ACCESS EXCLUSIVE</code>，並發變更堆得越多，這段可能越久。</li>
+<li><strong>不是 MVCC-safe</strong>：在 REPACK 開始前就取得 snapshot 的長交易，REPACK 完成後可能看到這張表是空的。跑之前先確認沒有長交易壓著。</li>
+<li>需要 replication slot（<code>max_repack_replication_slots</code>，預設 5，只能在 server 啟動時設定），且 <code>wal_level</code> 不能是 <code>minimal</code>。</li>
+<li>重寫期間並發更新或刪除超過約 1.04 億列，指令會失敗；寫入越熱，追蹤與套用變更的成本越高。</li>
+<li>需要額外磁碟空間暫存新表與新索引，暫時需要接近一份實際資料加索引大小的空間；也會產生大量 WAL，複寫環境要評估 replica 的追趕能力。</li>
+<li>執行者需要該表的 <code>MAINTAIN</code> 權限。進度可用新的 <code>pg_stat_progress_repack</code> view 觀察（也涵蓋 <code>CLUSTER</code> 與 <code>VACUUM FULL</code>）。</li>
+<li>REPACK 不是防 transaction ID wraparound 的工具，那件事還是交給一般 <code>VACUUM</code>。</li>
+</ul>
+<h2 id="驗證方法：製造膨脹再回收（數字待實測）"><a href="#驗證方法：製造膨脹再回收（數字待實測）" class="headerlink" title="驗證方法：製造膨脹再回收（數字待實測）"></a>驗證方法：製造膨脹再回收（數字待實測）</h2><p>以下 SQL 可直接在 PG19（Docker <code>postgres:19</code> 即可）執行。數字欄位先留空，跑完回填。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> version();</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 建表：100 萬列。注意一定要有主鍵，REPACK (CONCURRENTLY)</span></span><br><span class="line"><span class="comment">-- 沒有主鍵或 replica identity index 會直接報錯，</span></span><br><span class="line"><span class="comment">-- 所以不能用 CREATE TABLE AS 草草建表。</span></span><br><span class="line"><span class="keyword">CREATE TABLE</span> repack_demo (</span><br><span class="line">    id <span class="type">integer</span> <span class="keyword">PRIMARY KEY</span>,</span><br><span class="line">    payload text <span class="keyword">NOT NULL</span></span><br><span class="line">);</span><br><span class="line"><span class="keyword">INSERT INTO</span> repack_demo</span><br><span class="line"><span class="keyword">SELECT</span> g, repeat(<span class="string">&#x27;x&#x27;</span>, <span class="number">200</span>) <span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">1000000</span>) g;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 更新一半，製造 dead tuple 與膨脹</span></span><br><span class="line"><span class="keyword">UPDATE</span> repack_demo <span class="keyword">SET</span> payload <span class="operator">=</span> repeat(<span class="string">&#x27;y&#x27;</span>, <span class="number">200</span>) <span class="keyword">WHERE</span> id <span class="operator">%</span> <span class="number">2</span> <span class="operator">=</span> <span class="number">0</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 膨脹後的表大小</span></span><br><span class="line"><span class="keyword">SELECT</span> pg_size_pretty(pg_total_relation_size(<span class="string">&#x27;repack_demo&#x27;</span>));</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 記錄 WAL 起點（psql 變數，稍後直接算差值）</span></span><br><span class="line"><span class="keyword">SELECT</span> pg_current_wal_lsn() <span class="keyword">AS</span> lsn_before \gset</span><br><span class="line"></span><br><span class="line">\timing <span class="keyword">on</span></span><br><span class="line">REPACK (CONCURRENTLY, ANALYZE) repack_demo;</span><br><span class="line">\timing off</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 回收後的表大小與 WAL 產生量</span></span><br><span class="line"><span class="keyword">SELECT</span> pg_size_pretty(pg_total_relation_size(<span class="string">&#x27;repack_demo&#x27;</span>)) <span class="keyword">AS</span> size_after,</span><br><span class="line">       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), :<span class="string">&#x27;lsn_before&#x27;</span>)) <span class="keyword">AS</span> wal_generated;</span><br></pre></td></tr></table></figure>
+
+<p>想看 dead tuple 比例，先建擴充再查：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE</span> EXTENSION IF <span class="keyword">NOT</span> <span class="keyword">EXISTS</span> pgstattuple;</span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> pgstattuple(<span class="string">&#x27;repack_demo&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<p>實測要記錄的四個數字：</p>
+<table>
+<thead>
+<tr>
+<th>指標</th>
+<th>REPACK 前</th>
+<th>REPACK 後</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>表大小（pg_total_relation_size）</td>
+<td>待回填</td>
+<td>待回填</td>
+</tr>
+<tr>
+<td>耗時</td>
+<td>—</td>
+<td>待回填</td>
+</tr>
+<tr>
+<td>WAL 產生量（LSN 差）</td>
+<td>—</td>
+<td>待回填</td>
+</tr>
+<tr>
+<td>併發寫入是否中斷</td>
+<td>—</td>
+<td>待回填</td>
+</tr>
+</tbody></table>
+<p>併發驗證的方法：另開一個 session 持續 UPDATE 同一張表，同時跑 <code>REPACK (CONCURRENTLY)</code>，確認寫入不被擋、結束後資料一致，並用 <code>pg_locks</code> 抽樣觀察鎖的變化；執行進度則查 <code>pg_stat_progress_repack</code>。另外值得實測一個官方明講的坑：先開一個交易取得 snapshot 不提交，等 REPACK 跑完再在該交易裡 SELECT，驗證它是否真的看到空表。</p>
+<h2 id="順帶一提：PG19-其他值得注意的變化"><a href="#順帶一提：PG19-其他值得注意的變化" class="headerlink" title="順帶一提：PG19 其他值得注意的變化"></a>順帶一提：PG19 其他值得注意的變化</h2><ul>
+<li><strong>pg_plan_advice</strong>：把執行計畫的穩定化做成正式機制，對效能排查很有幫助，排查方法可參考我的 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能排查</a> 一文。</li>
+<li><strong>JIT 預設關閉</strong>：升級後查詢效能曲線可能改變，效能基準要重跑。</li>
+<li><strong>TOAST 預設壓縮改為 lz4</strong>（有編譯支援時）：大欄位的壓縮行為改變，背景原理見 <a href="/postgresql-varlena-toast-deep-dive/">PostgreSQL Varlena 與 TOAST 深挖</a>。</li>
+<li><strong>RADIUS 認證移除、md5 密碼警告</strong>：認證設定要檢查。</li>
+</ul>
+<h2 id="升級檢查清單"><a href="#升級檢查清單" class="headerlink" title="升級檢查清單"></a>升級檢查清單</h2><ol>
+<li>確認 JIT 預設關閉對關鍵查詢的影響，重跑效能基準。</li>
+<li>檢查認證設定：RADIUS 已移除，md5 密碼會出現警告，規劃改用 SCRAM。</li>
+<li>確認 TOAST 壓縮預設改 lz4 後，大欄位表的空間與 CPU 變化。</li>
+<li>膨脹表改用 <code>REPACK (CONCURRENTLY)</code> 排程回收，取代停機窗口的 <code>VACUUM FULL</code>。</li>
+<li>保守路線：生產環境等 19.1（預計 2027-02）再升級，先在測試環境驗證。</li>
+</ol>
+<h2 id="結論"><a href="#結論" class="headerlink" title="結論"></a>結論</h2><p>REPACK 是 PostgreSQL 19 最有感的新功能之一：膨脹回收從「要停機或裝擴充」變成核心內建的一條指令。<code>REPACK (CONCURRENTLY)</code> 的代價是磁碟暫存、WAL 量與併發追蹤成本，這些都可以用上面的實測方法量化，再決定排程策略。</p>
+<p>實測數字回填後，值得再補上與 <code>pg_repack</code> 的對照，看看核心實作是否已經能完全取代外部擴充。</p>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>： <a href="https://isdaniel.github.io/postgresql-19-repack-concurrently/">https://isdaniel.github.io/postgresql-19-repack-concurrently/</a> <br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-autovacuum/" rel="bookmark">Postgresql AutoVacuum 介紹</a></div>
+        <div class="popular-posts-excerpt"><p>深入介紹 PostgreSQL AutoVacuum 機制，解析 dead tuple 回收、MVCC 與 autovacuum worker 運作原理，了解為什麼 AutoVacuum 是 PostgreSQL 最重要的背景維護機制</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-hotupdate-vacuum/" rel="bookmark">postgresql HOT (heap only tuple) update 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL HOT (Heap Only Tuple) update 機制，了解更新資料時如何在 Heap Table 建立新版本、舊版本如何透過 VACUUM 回收，以及 HOT update 如何減少索引維護開銷提升效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
+        <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/map-theory/" rel="bookmark">資料庫查詢核心概念-地圖理論</a></div>
+        <div class="popular-posts-excerpt"><p>深入理解資料庫查詢優化器運作原理：用地圖理論解析 PostgreSQL 執行計畫生成機制，從 Parser、Planner 到 Executor，掌握統計資訊與成本估算，優化 SQL 查詢效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-migrator-online-postgresql-migration/" rel="bookmark">pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</a></div>
+        <div class="popular-posts-excerpt"><p>A hands-on guide to pg_dbmigrator, a Rust CLI for migrating PostgreSQL databases — covering offline dump/restore and the online logical-replication mode for near-zero-downtime cutovers.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-pidstat-real-time-postgresql-backend-monitoring/" rel="bookmark">pg_pidstat: Real-Time Per-Backend CPU, Memory, and I/O Monitoring for PostgreSQL</a></div>
+        <div class="popular-posts-excerpt"><p>pg_pidstat is a Rust-based PostgreSQL extension that adds real-time per-backend CPU, memory, I/O, and context switch monitoring via a single SQL view.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-walstream-rust-postgresql-wal-streaming/" rel="bookmark">pg-walstream: High-Performance PostgreSQL WAL Streaming in Rust</a></div>
+        <div class="popular-posts-excerpt"><p>A high-performance Rust library for parsing and streaming PostgreSQL WAL messages via logical replication — with load testing results showing 200K+ events/sec.</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/REPACK/" rel="tag"># REPACK</a>
+              <a href="/tags/Vacuum/" rel="tag"># Vacuum</a>
+              <a href="/tags/PostgreSQL-19/" rel="tag"># PostgreSQL-19</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/ai-music-azure-serverless-gpu/" rel="prev" title="用 Azure 打造 AI 作曲網站：輸入想法或自己的歌詞，十幾分鐘後得到一首完整的歌">
+      <i class="fa fa-chevron-left"></i> 用 Azure 打造 AI 作曲網站：輸入想法或自己的歌詞，十幾分鐘後得到一首完整的歌
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80"><span class="nav-number">1.</span> <span class="nav-text">前言</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E8%86%A8%E8%84%B9%E6%80%8E%E9%BA%BC%E4%BE%86"><span class="nav-number">2.</span> <span class="nav-text">膨脹怎麼來</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E8%88%8A%E5%B7%A5%E5%85%B7%E5%B0%8D%E7%85%A7"><span class="nav-number">3.</span> <span class="nav-text">舊工具對照</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#REPACK-%E8%AA%9E%E6%B3%95%E8%88%87%E9%99%90%E5%88%B6"><span class="nav-number">4.</span> <span class="nav-text">REPACK 語法與限制</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E9%A9%97%E8%AD%89%E6%96%B9%E6%B3%95%EF%BC%9A%E8%A3%BD%E9%80%A0%E8%86%A8%E8%84%B9%E5%86%8D%E5%9B%9E%E6%94%B6%EF%BC%88%E6%95%B8%E5%AD%97%E5%BE%85%E5%AF%A6%E6%B8%AC%EF%BC%89"><span class="nav-number">5.</span> <span class="nav-text">驗證方法：製造膨脹再回收（數字待實測）</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E9%A0%86%E5%B8%B6%E4%B8%80%E6%8F%90%EF%BC%9APG19-%E5%85%B6%E4%BB%96%E5%80%BC%E5%BE%97%E6%B3%A8%E6%84%8F%E7%9A%84%E8%AE%8A%E5%8C%96"><span class="nav-number">6.</span> <span class="nav-text">順帶一提：PG19 其他值得注意的變化</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8D%87%E7%B4%9A%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">7.</span> <span class="nav-text">升級檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E7%B5%90%E8%AB%96"><span class="nav-number">8.</span> <span class="nav-text">結論</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">137</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">80</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">163</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">740k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">11:12</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-19-repack-concurrently/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-19-repack-concurrently/";
+    this.page.identifier = "postgresql-19-repack-concurrently/";
+    this.page.title = "PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
