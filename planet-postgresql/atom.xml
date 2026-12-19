@@ -4,12 +4,103 @@
   <subtitle>PostgreSQL internals, Rust extensions and performance work by Daniel Shih</subtitle>
   <link href="https://isdaniel.github.io/planet-postgresql/atom.xml" rel="self"/>
   <link href="https://isdaniel.github.io/"/>
-  <updated>2026-12-18T10:00:00.000Z</updated>
+  <updated>2026-12-19T07:00:00.000Z</updated>
   <id>https://isdaniel.github.io/planet-postgresql/</id>
   <author>
     <name>Daniel Shih</name>
     <uri>https://isdaniel.github.io/about/</uri>
   </author>
+  <entry>
+    <title>PostgreSQL 19 REPACK: VACUUM FULL Without the Downtime — and What It Costs</title>
+    <link href="https://isdaniel.github.io/postgresql-19-repack-concurrently-en/"/>
+    <id>https://isdaniel.github.io/postgresql-19-repack-concurrently-en/</id>
+    <published>2026-12-19T07:00:00.000Z</published>
+    <updated>2026-12-19T07:00:00.000Z</updated>
+    <author><name>Daniel Shih</name></author>
+    <summary>PostgreSQL 19 adds REPACK. REPACK (CONCURRENTLY) rewrites a bloated table and returns space to the OS while reads and writes continue, taking only a brief ACCESS EXCLUSIVE lock at the final swap. Here is how it compares to VACUUM FULL, CLUSTER, and pg_repack, plus its limits and an upgrade checklist.</summary>
+    <content type="html">&lt;p&gt;Every long-lived PostgreSQL table eventually bloats: rows are updated and deleted, but the table file never shrinks. Until now, returning that space to the operating system meant &lt;code&gt;VACUUM FULL&lt;/code&gt; or &lt;code&gt;CLUSTER&lt;/code&gt; — both take an &lt;code&gt;ACCESS EXCLUSIVE&lt;/code&gt; lock, i.e. downtime — or the external &lt;code&gt;pg_repack&lt;/code&gt; extension, which works well but needs separate installation and triggers.&lt;/p&gt;
+&lt;p&gt;PostgreSQL 19 moves this into core with the new &lt;code&gt;REPACK&lt;/code&gt; command. &lt;code&gt;REPACK (CONCURRENTLY)&lt;/code&gt; rewrites the table while reads and writes continue, taking only a brief &lt;code&gt;ACCESS EXCLUSIVE&lt;/code&gt; lock for the final file swap.&lt;/p&gt;
+&lt;p&gt;This post covers where bloat comes from, how REPACK compares to the older tools, its syntax and limits, and a runnable script to create bloat and reclaim it. Measured numbers are left blank until I run it on a local PG19 instance — the method and how to read the results come first.&lt;/p&gt;
+&lt;h2 id=&quot;Where-bloat-comes-from&quot;&gt;&lt;a href=&quot;#Where-bloat-comes-from&quot; class=&quot;headerlink&quot; title=&quot;Where bloat comes from&quot;&gt;&lt;/a&gt;Where bloat comes from&lt;/h2&gt;&lt;p&gt;MVCC means &lt;code&gt;UPDATE&lt;/code&gt; and &lt;code&gt;DELETE&lt;/code&gt; leave dead tuples behind for vacuum to reclaim (I covered the details in my &lt;a href=&quot;https://isdaniel.github.io/postgresql-autovacuum/&quot;&gt;autovacuum&lt;/a&gt; and &lt;a href=&quot;https://isdaniel.github.io/postgresql-hotupdate-vacuum/&quot;&gt;HOT update&lt;/a&gt; notes). The short version:&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;Plain &lt;code&gt;VACUUM&lt;/code&gt; marks dead-tuple space as reusable but &lt;strong&gt;does not return it to the OS&lt;/strong&gt;; the file size stays.&lt;/li&gt;
+&lt;li&gt;After a mass delete or update, half the file can be holes — and sequential scans, backups, and cache efficiency all pay for it.&lt;/li&gt;
+&lt;li&gt;Reclaiming that space requires rewriting the whole table. That is what REPACK does.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h2 id=&quot;The-older-tools-compared&quot;&gt;&lt;a href=&quot;#The-older-tools-compared&quot; class=&quot;headerlink&quot; title=&quot;The older tools, compared&quot;&gt;&lt;/a&gt;The older tools, compared&lt;/h2&gt;&lt;table&gt;
+&lt;thead&gt;
+&lt;tr&gt;
+&lt;th&gt;Tool&lt;/th&gt;
+&lt;th&gt;Returns space to OS&lt;/th&gt;
+&lt;th&gt;Locking&lt;/th&gt;
+&lt;th&gt;Notes&lt;/th&gt;
+&lt;/tr&gt;
+&lt;/thead&gt;
+&lt;tbody&gt;&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;VACUUM&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;No&lt;/td&gt;
+&lt;td&gt;Does not block reads&amp;#x2F;writes&lt;/td&gt;
+&lt;td&gt;Daily maintenance, autovacuum runs it&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;VACUUM FULL&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Yes&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;ACCESS EXCLUSIVE&lt;/code&gt; throughout&lt;/td&gt;
+&lt;td&gt;Full rewrite, downtime&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;CLUSTER&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Yes&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;ACCESS EXCLUSIVE&lt;/code&gt; throughout&lt;/td&gt;
+&lt;td&gt;Rewrite + reorder by index&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;pg_repack&lt;/code&gt; (extension)&lt;/td&gt;
+&lt;td&gt;Yes&lt;/td&gt;
+&lt;td&gt;Brief locks&lt;/td&gt;
+&lt;td&gt;Shadow table + triggers, separate install&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;REPACK&lt;/code&gt; (PG19)&lt;/td&gt;
+&lt;td&gt;Yes&lt;/td&gt;
+&lt;td&gt;Depends on mode&lt;/td&gt;
+&lt;td&gt;Built into core&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;REPACK (CONCURRENTLY)&lt;/code&gt; (PG19)&lt;/td&gt;
+&lt;td&gt;Yes&lt;/td&gt;
+&lt;td&gt;Reads&amp;#x2F;writes continue; brief exclusive lock at swap&lt;/td&gt;
+&lt;td&gt;Concurrent mode, limits below&lt;/td&gt;
+&lt;/tr&gt;
+&lt;/tbody&gt;&lt;/table&gt;
+&lt;h2 id=&quot;Syntax-and-limits&quot;&gt;&lt;a href=&quot;#Syntax-and-limits&quot; class=&quot;headerlink&quot; title=&quot;Syntax and limits&quot;&gt;&lt;/a&gt;Syntax and limits&lt;/h2&gt;&lt;figure class=&quot;highlight sql&quot;&gt;&lt;table&gt;&lt;tr&gt;&lt;td class=&quot;gutter&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;1&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;2&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;3&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;4&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;5&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;6&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;7&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;8&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;td class=&quot;code&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- Plain mode (locks the table, similar to VACUUM FULL)&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;REPACK repack_demo;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- Concurrent mode (reads and writes continue)&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;REPACK (CONCURRENTLY) repack_demo;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- Reorder by index (the CLUSTER use case)&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;REPACK repack_demo &lt;span class=&quot;keyword&quot;&gt;USING&lt;/span&gt; INDEX repack_demo_pkey;&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/figure&gt;
+
+&lt;p&gt;Limits to know before running it (per the official &lt;code&gt;sql-repack&lt;/code&gt; documentation):&lt;/p&gt;
+&lt;ul&gt;
+&lt;li&gt;&lt;strong&gt;A primary key or index-based replica identity is required&lt;/strong&gt; for &lt;code&gt;CONCURRENTLY&lt;/code&gt;; it tracks concurrent changes via logical decoding and must be able to identify each row. Deferrable primary keys and &lt;code&gt;REPLICA IDENTITY NOTHING&lt;/code&gt; do not work. A table built with &lt;code&gt;CREATE TABLE AS&lt;/code&gt; (no primary key) will fail — the script below avoids that trap.&lt;/li&gt;
+&lt;li&gt;Partitioned, &lt;code&gt;UNLOGGED&lt;/code&gt;, temporary, system catalog, and TOAST tables cannot use &lt;code&gt;CONCURRENTLY&lt;/code&gt;, and it cannot run inside a transaction block.&lt;/li&gt;
+&lt;li&gt;It is not lock-free: the main phase holds &lt;code&gt;SHARE UPDATE EXCLUSIVE&lt;/code&gt; (does not block reads&amp;#x2F;writes), but the final swap still needs a brief &lt;code&gt;ACCESS EXCLUSIVE&lt;/code&gt; lock, and that window grows with the backlog of concurrent changes.&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;It is not MVCC-safe&lt;/strong&gt;: a long-running transaction that took its snapshot before REPACK started may see the table as empty afterwards. Check for long transactions first.&lt;/li&gt;
+&lt;li&gt;It needs a replication slot (&lt;code&gt;max_repack_replication_slots&lt;/code&gt;, default 5, settable only at server start) and &lt;code&gt;wal_level&lt;/code&gt; cannot be &lt;code&gt;minimal&lt;/code&gt;.&lt;/li&gt;
+&lt;li&gt;If more than roughly 104 million rows are concurrently updated or deleted during the rewrite, the command fails; hotter write workloads pay more to track and apply changes.&lt;/li&gt;
+&lt;li&gt;You need spare disk for the new table and indexes (roughly the live data plus index size), and it generates substantial WAL — check replica catch-up capacity in replicated setups.&lt;/li&gt;
+&lt;li&gt;The executor needs &lt;code&gt;MAINTAIN&lt;/code&gt; privilege on the table. Progress is visible in the new &lt;code&gt;pg_stat_progress_repack&lt;/code&gt; view (which also covers &lt;code&gt;CLUSTER&lt;/code&gt; and &lt;code&gt;VACUUM FULL&lt;/code&gt;).&lt;/li&gt;
+&lt;li&gt;REPACK is not a transaction-ID-wraparound tool; that remains plain &lt;code&gt;VACUUM&lt;/code&gt;‘s job.&lt;/li&gt;
+&lt;/ul&gt;
+&lt;h2 id=&quot;Try-it-create-bloat-then-reclaim-it&quot;&gt;&lt;a href=&quot;#Try-it-create-bloat-then-reclaim-it&quot; class=&quot;headerlink&quot; title=&quot;Try it: create bloat, then reclaim it&quot;&gt;&lt;/a&gt;Try it: create bloat, then reclaim it&lt;/h2&gt;&lt;p&gt;Runnable on PG19 (Docker &lt;code&gt;postgres:19&lt;/code&gt; is enough). Numbers to be filled in after a local run.&lt;/p&gt;
+&lt;figure class=&quot;highlight sql&quot;&gt;&lt;table&gt;&lt;tr&gt;&lt;td class=&quot;gutter&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;1&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;2&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;3&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;4&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;5&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;6&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;7&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;8&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;9&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;10&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;11&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;td class=&quot;code&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;keyword&quot;&gt;SELECT&lt;/span&gt; version();&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- Primary key required: REPACK (CONCURRENTLY) fails without one,&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- so do not build this with CREATE TABLE AS.&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;keyword&quot;&gt;CREATE TABLE&lt;/span&gt; repack_demo (&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;    id &lt;span class=&quot;type&quot;&gt;integer&lt;/span&gt; &lt;span class=&quot;keyword&quot;&gt;PRIMARY KEY&lt;/span&gt;,&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;    payload text &lt;span class=&quot;keyword&quot;&gt;NOT NULL&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;);&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- ... insert 1M rows, delete/update most of them, VACUUM,&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- then compare pg_total_relation_size before/after&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- REPACK (CONCURRENTLY) repack_demo;&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/figure&gt;
+
+&lt;h2 id=&quot;Upgrade-checklist&quot;&gt;&lt;a href=&quot;#Upgrade-checklist&quot; class=&quot;headerlink&quot; title=&quot;Upgrade checklist&quot;&gt;&lt;/a&gt;Upgrade checklist&lt;/h2&gt;&lt;ul&gt;
+&lt;li&gt;&lt;input disabled=&quot;&quot; type=&quot;checkbox&quot;&gt; Confirm every candidate table has a primary key or replica identity index&lt;/li&gt;
+&lt;li&gt;&lt;input disabled=&quot;&quot; type=&quot;checkbox&quot;&gt; Check &lt;code&gt;wal_level&lt;/code&gt; and &lt;code&gt;max_repack_replication_slots&lt;/code&gt; before the window&lt;/li&gt;
+&lt;li&gt;&lt;input disabled=&quot;&quot; type=&quot;checkbox&quot;&gt; No long-running transactions holding old snapshots&lt;/li&gt;
+&lt;li&gt;&lt;input disabled=&quot;&quot; type=&quot;checkbox&quot;&gt; Free disk &amp;gt;&amp;#x3D; live table + indexes; replica WAL catch-up headroom&lt;/li&gt;
+&lt;li&gt;&lt;input disabled=&quot;&quot; type=&quot;checkbox&quot;&gt; Watch &lt;code&gt;pg_stat_progress_repack&lt;/code&gt; during the run&lt;/li&gt;
+&lt;/ul&gt;
+&lt;p&gt;Chinese version: &lt;a href=&quot;https://isdaniel.github.io/postgresql-19-repack-concurrently/&quot;&gt;PostgreSQL 19 REPACK&lt;/a&gt;&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;此文作者&lt;/strong&gt;：Daniel Shih(石頭)&lt;br /&gt;&lt;strong&gt;此文地址&lt;/strong&gt;： &lt;a href=&quot;https://isdaniel.github.io/postgresql-19-repack-concurrently-en/&quot;&gt;https://isdaniel.github.io/postgresql-19-repack-concurrently-en/&lt;/a&gt; &lt;br /&gt;&lt;strong&gt;版權聲明&lt;/strong&gt;：本博客所有文章除特別聲明外，均採用 &lt;a target=&quot;_blank&quot; rel=&quot;noopener&quot; href=&quot;https://creativecommons.org/licenses/by-nc-sa/3.0/tw/&quot;&gt;CC BY-NC-SA 3.0 TW&lt;/a&gt; 許可協議。轉載請註明出處！&lt;/p&gt;
+</content>
+  </entry>
   <entry>
     <title>pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</title>
     <link href="https://isdaniel.github.io/pg-migrator-online-postgresql-migration/"/>
