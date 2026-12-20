@@ -124,7 +124,7 @@
   <meta name="google-adsense-account" content="ca-pub-9964202165342528">
 
 <meta name="keywords" content="pgvector,PostgreSQL,TOAST,halfvec,HNSW,STORAGE PLAIN,detoast,iterative index scan,vector storage,embedding">
-<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/"},"headline":"pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN","description":"1536 維 vector 佔 6152 bytes，早就超過 TOAST 閾值。本文從儲存大小、detoast、planner 成本估算一路拆到 halfvec 與 STORAGE PLAIN 的取捨，附可重現 SQL 與 recall 驗證方法；效能數字待實測回填，不編造 benchmark。","datePublished":"2026-12-20T01:16:00.000Z","dateModified":"2026-12-20T01:16:00.000Z","wordCount":2856,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"pgvector,PostgreSQL,TOAST,halfvec,HNSW,STORAGE PLAIN,detoast,iterative index scan,vector storage,embedding"},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Performance-Tuning","item":"https://isdaniel.github.io/categories/PostgreSQL/Performance-Tuning/"},{"@type":"ListItem","position":4,"name":"pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN","item":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/"}]}]}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/"},"headline":"pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN","description":"1536 維 vector 佔 6152 bytes，早就超過 TOAST 閾值。本文從儲存大小、detoast、planner 成本估算一路拆到 halfvec 與 STORAGE PLAIN 的取捨，附可重現 SQL 與 recall 驗證方法；效能數字待實測回填，不編造 benchmark。","datePublished":"2026-12-20T01:16:00.000Z","dateModified":"2026-12-20T01:16:00.000Z","wordCount":2854,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"pgvector,PostgreSQL,TOAST,halfvec,HNSW,STORAGE PLAIN,detoast,iterative index scan,vector storage,embedding"},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Performance-Tuning","item":"https://isdaniel.github.io/categories/PostgreSQL/Performance-Tuning/"},{"@type":"ListItem","position":4,"name":"pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN","item":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/"}]}]}</script>
 </head>
 
 <body itemscope itemtype="http://schema.org/WebPage">
@@ -495,7 +495,7 @@
 </ol>
 <h2 id="結語"><a href="#結語" class="headerlink" title="結語"></a>結語</h2><p>pgvector 的效能問題有一半不在圖演算法，而在「向量住在哪裡」。1536 維向量是 6 KB 的大欄位，它與 TOAST、planner、buffer cache 的互動，決定了 HNSW 參數調得再好也救不回來的那部分成本。先把儲存組合選對、用自己的資料量 recall 與 buffers，再去調 <code>ef_search</code>，順序不要反過來。</p>
 <p>參考：<a target="_blank" rel="noopener" href="https://github.com/pgvector/pgvector">pgvector 官方文件</a>（Storing &#x2F; Performance &#x2F; Troubleshooting &#x2F; Reference 各節）。</p>
-<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>： <a href="https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/">https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/</a> <br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/">https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
 
     </div>
 
@@ -734,12 +734,12 @@ Certifications：
     <span class="post-meta-item-icon">
       <i class="fa fa-area-chart"></i>
     </span>
-    <span title="總字數">755k</span>
+    <span title="總字數">756k</span>
     <span class="post-meta-divider">|</span>
     <span class="post-meta-item-icon">
       <i class="fa fa-coffee"></i>
     </span>
-    <span title="所需總閱讀時間">11:26</span>
+    <span title="所需總閱讀時間">11:27</span>
 </div>
   <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
   </div>
