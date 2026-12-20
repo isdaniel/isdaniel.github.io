@@ -1,0 +1,848 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="1536 維 vector 佔 6152 bytes，早就超過 TOAST 閾值。本文從儲存大小、detoast、planner 成本估算一路拆到 halfvec 與 STORAGE PLAIN 的取捨，附可重現 SQL 與 recall 驗證方法；效能數字待實測回填，不編造 benchmark。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN">
+<meta property="og:url" content="https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="1536 維 vector 佔 6152 bytes，早就超過 TOAST 閾值。本文從儲存大小、detoast、planner 成本估算一路拆到 halfvec 與 STORAGE PLAIN 的取捨，附可重現 SQL 與 recall 驗證方法；效能數字待實測回填，不編造 benchmark。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/default-og-image.png">
+<meta property="article:published_time" content="2026-12-20T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-20T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="HNSW">
+<meta property="article:tag" content="Performance-Tuning">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="TOAST">
+<meta property="article:tag" content="halfvec">
+<meta property="article:tag" content="pgvector">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/default-og-image.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="pgvector,PostgreSQL,TOAST,halfvec,HNSW,STORAGE PLAIN,detoast,iterative index scan,vector storage,embedding">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/"},"headline":"pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN","description":"1536 維 vector 佔 6152 bytes，早就超過 TOAST 閾值。本文從儲存大小、detoast、planner 成本估算一路拆到 halfvec 與 STORAGE PLAIN 的取捨，附可重現 SQL 與 recall 驗證方法；效能數字待實測回填，不編造 benchmark。","datePublished":"2026-12-20T01:16:00.000Z","dateModified":"2026-12-20T01:16:00.000Z","wordCount":2856,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"pgvector,PostgreSQL,TOAST,halfvec,HNSW,STORAGE PLAIN,detoast,iterative index scan,vector storage,embedding"},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Performance-Tuning","item":"https://isdaniel.github.io/categories/PostgreSQL/Performance-Tuning/"},{"@type":"ListItem","position":4,"name":"pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN","item":"https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">166</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">80</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">139</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-20 09:16:00" datetime="2026-12-20T09:16:00+08:00">2026-12-20</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Performance-Tuning/" rel="index"><span>Performance-Tuning</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/pgvector-toast-halfvec-hnsw/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="pgvector-toast-halfvec-hnsw/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>6.8k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>6 分鐘</span>
+            </span>
+            <div class="post-description">1536 維 vector 佔 6152 bytes，早就超過 TOAST 閾值。本文從儲存大小、detoast、planner 成本估算一路拆到 halfvec 與 STORAGE PLAIN 的取捨，附可重現 SQL 與 recall 驗證方法；效能數字待實測回填，不編造 benchmark。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <h2 id="前言：索引建了，還是慢"><a href="#前言：索引建了，還是慢" class="headerlink" title="前言：索引建了，還是慢"></a>前言：索引建了，還是慢</h2><p>pgvector 上線後最常見的排查路徑是：建 HNSW、調 <code>hnsw.ef_search</code>、再調 <code>m</code> 與 <code>ef_construction</code>。這些都重要，但它們只處理「圖怎麼走」。如果你的 embedding 是 768、1024、1536 維，另一個成本在圖之外，而且常常先發生：<strong>向量根本不在主表那一頁裡，它在 TOAST 表裡</strong>。</p>
+<p>這篇從儲存層切入：先算大小，再看 TOAST 如何改變 I&#x2F;O 與 planner 的判斷，最後比較 <code>vector</code>、<code>halfvec</code>、<code>STORAGE PLAIN</code> 三種組合的代價。TOAST 本身的機制（varlena header、切塊、detoast 流程）我在 <a href="/postgresql-varlena-toast-deep-dive/">深入 PostgreSQL 變長度資料儲存：Varlena 與 TOAST 機制完整解析</a> 拆過，這裡只談它撞上向量時的後果。效能排查的整體方法見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>，頁面佈局見 <a href="/postgresql-page-deepknow/">postgresql Page 深入淺出</a>；更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>。</p>
+<p>先講結論，後面再證明：</p>
+<ul>
+<li>1536 維 <code>vector</code> 是 6152 bytes，遠超約 2 KB 的 TOAST 閾值，預設幾乎必然 out-of-line。</li>
+<li>pgvector 官方效能建議只有兩句：用 <code>halfvec</code> 縮小 working set、用 <code>PLAIN</code> storage。兩句背後都是儲存層，不是索引層。</li>
+<li><code>PLAIN</code> 不是免費的：它把大欄位塞回 heap page，換來的是其他欄位掃描、更新與 vacuum 的代價。要不要用，取決於你的查詢形狀。</li>
+</ul>
+<h2 id="一、先算大小：向量是「大欄位」，不是一般欄位"><a href="#一、先算大小：向量是「大欄位」，不是一般欄位" class="headerlink" title="一、先算大小：向量是「大欄位」，不是一般欄位"></a>一、先算大小：向量是「大欄位」，不是一般欄位</h2><p>依 pgvector 官方文件（<a target="_blank" rel="noopener" href="https://github.com/pgvector/pgvector">pgvector&#x2F;pgvector</a>）：</p>
+<ul>
+<li><code>vector</code>：<code>4 * dimensions + 8</code> bytes（每維一個 float32）</li>
+<li><code>halfvec</code>：<code>2 * dimensions + 8</code> bytes（每維一個 float16）</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>維度</th>
+<th><code>vector</code></th>
+<th><code>halfvec</code></th>
+<th>相對 8 KB page</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>384</td>
+<td>1,544 B</td>
+<td>776 B</td>
+<td>兩者都可能 inline</td>
+</tr>
+<tr>
+<td>768</td>
+<td>3,080 B</td>
+<td>1,544 B</td>
+<td><code>vector</code> 超過 TOAST 閾值</td>
+</tr>
+<tr>
+<td>1024</td>
+<td>4,104 B</td>
+<td>2,056 B</td>
+<td><code>halfvec</code> 約在閾值邊緣</td>
+</tr>
+<tr>
+<td>1536</td>
+<td>6,152 B</td>
+<td>3,080 B</td>
+<td>兩者都超過閾值</td>
+</tr>
+<tr>
+<td>3072</td>
+<td>12,296 B</td>
+<td>6,152 B</td>
+<td><code>vector</code> 超過單一 page，且超過 HNSW 2000 維上限</td>
+</tr>
+</tbody></table>
+<p>PostgreSQL 的 TOAST 觸發點約在 tuple 超過 2 KB（<code>TOAST_TUPLE_THRESHOLD</code>，預設 page 的四分之一量級）時。也就是說，<strong>768 維以上的 <code>vector</code> 欄位，在預設 storage 策略下基本都會被搬到 TOAST 表</strong>，主表只留一個 external pointer。這不是異常，是設計；但它改變了三件事。</p>
+<h2 id="二、TOAST-對向量查詢的三個隱形稅"><a href="#二、TOAST-對向量查詢的三個隱形稅" class="headerlink" title="二、TOAST 對向量查詢的三個隱形稅"></a>二、TOAST 對向量查詢的三個隱形稅</h2><h3 id="1-detoast：每次碰向量都要多讀一張表"><a href="#1-detoast：每次碰向量都要多讀一張表" class="headerlink" title="1. detoast：每次碰向量都要多讀一張表"></a>1. detoast：每次碰向量都要多讀一張表</h3><p>距離運算需要完整的向量值。向量在 TOAST 裡，executor 就得依 pointer 去 TOAST 表把 chunk 撈回來重組（detoast），才做得了 <code>&lt;=&gt;</code>。HNSW 索引裡存的是索引自己的向量副本，圖遍歷本身不碰 heap；但只要查詢需要回 heap 取其他欄位、或做 exact search 全表算距離、或 re-rank，detoast 成本就出現。<code>EXPLAIN (ANALYZE, BUFFERS)</code> 裡它不會標成「TOAST」，只會表現為比預期多的 buffer 讀取——這也是它容易被漏看的原因。</p>
+<h3 id="2-planner-看不見-out-of-line-的大小"><a href="#2-planner-看不見-out-of-line-的大小" class="headerlink" title="2. planner 看不見 out-of-line 的大小"></a>2. planner 看不見 out-of-line 的大小</h3><p>pgvector 官方 Troubleshooting 明講：planner 的成本估算不考慮 out-of-line storage，所以一張實際很大的表，在 planner 眼中可能「看起來很小」，平行掃描（parallel table scan）被低估、選不出來，exact search 因此跑成 serial scan。官方給的兩個解法是調低平行掃描門檻參數，或把向量改成 inline 儲存（<code>SET STORAGE PLAIN</code>）。換句話說，TOAST 在這裡扭曲的不是 I&#x2F;O，是<strong>計畫選擇</strong>。</p>
+<h3 id="3-壓縮嘗試多半是白工"><a href="#3-壓縮嘗試多半是白工" class="headerlink" title="3. 壓縮嘗試多半是白工"></a>3. 壓縮嘗試多半是白工</h3><p><code>EXTENDED</code> 策略會先嘗試壓縮再 out-of-line。embedding 是高熵的浮點數陣列，pglz&#x2F;lz4 對它幾乎壓不動，於是每次寫入都付一次壓縮嘗試的 CPU，換不到空間。先查你的欄位實際是哪種 storage，不要用猜的：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> attname, attstorage</span><br><span class="line"><span class="keyword">FROM</span> pg_attribute</span><br><span class="line"><span class="keyword">WHERE</span> attrelid <span class="operator">=</span> <span class="string">&#x27;items&#x27;</span>::regclass <span class="keyword">AND</span> attnum <span class="operator">&gt;</span> <span class="number">0</span> <span class="keyword">AND</span> <span class="keyword">NOT</span> attisdropped;</span><br><span class="line"><span class="comment">-- p = PLAIN, e = EXTENDED, x = EXTERNAL, m = MAIN</span></span><br></pre></td></tr></table></figure>
+
+<h2 id="三、三種儲存組合，代價各在哪"><a href="#三、三種儲存組合，代價各在哪" class="headerlink" title="三、三種儲存組合，代價各在哪"></a>三、三種儲存組合，代價各在哪</h2><h3 id="vector-預設-storage"><a href="#vector-預設-storage" class="headerlink" title="vector + 預設 storage"></a><code>vector</code> + 預設 storage</h3><p>主表 tuple 小，非向量欄位的掃描與更新便宜；代價是上面三個稅：detoast、planner 低估、壓縮白工。適合向量查詢佔比低、表以一般 OLTP 欄位為主的場景。</p>
+<h3 id="halfvec：先把-working-set-砍半"><a href="#halfvec：先把-working-set-砍半" class="headerlink" title="halfvec：先把 working set 砍半"></a><code>halfvec</code>：先把 working set 砍半</h3><p>官方 Scaling 建議的第一步就是「表格用 <code>halfvec</code> 取代 <code>vector</code>」。1536 維從 6152 B 降到 3080 B，heap、TOAST、HNSW 索引全部跟著變小，cache 裡能放的向量變多。附帶好處：HNSW&#x2F;IVFFlat 的維度上限 <code>vector</code> 是 2000、<code>halfvec</code> 是 4000，3072 維的模型用 <code>vector</code> 建不了索引、用 <code>halfvec</code> 可以。</p>
+<p>代價是精度：float16 的有效位數遠少於 float32，距離排序會跟著擾動。<strong>這不能用感覺判斷，要量 recall</strong>（方法在下一節）。如果 recall 掉太多，還有中間路線：表裡存 <code>vector</code>，只用 expression index 以 half 精度建索引（<code>USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops)</code>），查詢時也要寫同樣的 cast 表達式，planner 才會用那個索引。</p>
+<h3 id="STORAGE-PLAIN：把向量塞回-heap-page"><a href="#STORAGE-PLAIN：把向量塞回-heap-page" class="headerlink" title="STORAGE PLAIN：把向量塞回 heap page"></a><code>STORAGE PLAIN</code>：把向量塞回 heap page</h3><p><code>PLAIN</code> 禁止壓縮與 out-of-line，向量直接住在主表 tuple 裡。官方說這是「best performance」的儲存方式，理由對應前面的稅：沒有 detoast、planner 看到的表大小是真的、沒有壓縮白工。</p>
+<p>代價同樣真實：</p>
+<ul>
+<li>1536 維 <code>vector</code> 一列就佔 6 KB 多，一個 8 KB page 基本只放一列。只查 id、title 的查詢也要把整頁讀進來，buffer cache 被向量擠滿。</li>
+<li>更新其他欄位時，整列（含向量）都要寫新版本，WAL 與 vacuum 成本跟著放大；HOT update 的空間條件也更難滿足。</li>
+<li>tuple 必須塞得進單一 page：3072 維 <code>vector</code> 是 12,296 B，<code>PLAIN</code> 直接放不下，這條路不存在。</li>
+</ul>
+<p>所以實務上常見的組合是 <strong><code>halfvec</code> + <code>STORAGE PLAIN</code></strong>：3080 B 一列，一頁約放兩列，避開 detoast 又不至於一頁一列。官方文件範例正是 <code>embedding halfvec(3) STORAGE PLAIN</code>。</p>
+<table>
+<thead>
+<tr>
+<th>組合</th>
+<th>detoast</th>
+<th>planner 估算</th>
+<th>非向量查詢成本</th>
+<th>精度</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>vector</code> 預設</td>
+<td>有</td>
+<td>低估 out-of-line</td>
+<td>低</td>
+<td>完整</td>
+</tr>
+<tr>
+<td><code>halfvec</code> 預設</td>
+<td>仍可能有</td>
+<td>低估</td>
+<td>低</td>
+<td>降</td>
+</tr>
+<tr>
+<td><code>vector</code> + PLAIN</td>
+<td>無</td>
+<td>正確</td>
+<td>高（一頁約一列）</td>
+<td>完整</td>
+</tr>
+<tr>
+<td><code>halfvec</code> + PLAIN</td>
+<td>無</td>
+<td>正確</td>
+<td>中（一頁約兩列）</td>
+<td>降</td>
+</tr>
+</tbody></table>
+<h2 id="四、驗證方法：自己跑，不要信別人的數字"><a href="#四、驗證方法：自己跑，不要信別人的數字" class="headerlink" title="四、驗證方法：自己跑，不要信別人的數字"></a>四、驗證方法：自己跑，不要信別人的數字</h2><p>以下腳本在裝了 pgvector 的 PostgreSQL 上可直接跑（Docker <code>pgvector/pgvector:pg18</code> 之類的 image 即可；版本先確認：<code>SELECT extversion FROM pg_extension WHERE extname = &#39;vector&#39;;</code>）。它建三張表灌同樣的隨機向量，比較大小分佈。<strong>耗時與 buffer 數字本文不預填</strong>，跑完把你的環境數字回填——別人的 benchmark 對你的資料分佈沒有意義。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE</span> EXTENSION IF <span class="keyword">NOT</span> <span class="keyword">EXISTS</span> vector;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 產生一支 1536 維隨機向量（文字組裝後 cast，避免 array 型別不一致）</span></span><br><span class="line"><span class="keyword">CREATE</span> <span class="keyword">OR</span> REPLACE <span class="keyword">FUNCTION</span> rand_vec1536() <span class="keyword">RETURNS</span> vector(<span class="number">1536</span>) <span class="keyword">AS</span> $$</span><br><span class="line">  <span class="keyword">SELECT</span> (<span class="string">&#x27;[&#x27;</span> <span class="operator">||</span> string_agg(random()::text, <span class="string">&#x27;,&#x27;</span>) <span class="operator">||</span> <span class="string">&#x27;]&#x27;</span>)::vector(<span class="number">1536</span>)</span><br><span class="line">  <span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">1536</span>);</span><br><span class="line">$$ <span class="keyword">LANGUAGE</span> <span class="keyword">sql</span> VOLATILE;</span><br><span class="line"></span><br><span class="line"><span class="keyword">CREATE TABLE</span> vec_default (id <span class="type">bigint</span> <span class="keyword">PRIMARY KEY</span>, embedding vector(<span class="number">1536</span>));</span><br><span class="line"><span class="keyword">CREATE TABLE</span> vec_plain   (id <span class="type">bigint</span> <span class="keyword">PRIMARY KEY</span>, embedding vector(<span class="number">1536</span>) STORAGE PLAIN);</span><br><span class="line"><span class="keyword">CREATE TABLE</span> half_plain  (id <span class="type">bigint</span> <span class="keyword">PRIMARY KEY</span>, embedding halfvec(<span class="number">1536</span>) STORAGE PLAIN);</span><br><span class="line"></span><br><span class="line"><span class="keyword">INSERT INTO</span> vec_default <span class="keyword">SELECT</span> g, rand_vec1536() <span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">20000</span>) g;</span><br><span class="line"><span class="keyword">INSERT INTO</span> vec_plain   <span class="keyword">SELECT</span> id, embedding <span class="keyword">FROM</span> vec_default;</span><br><span class="line"><span class="keyword">INSERT INTO</span> half_plain  <span class="keyword">SELECT</span> id, embedding::halfvec(<span class="number">1536</span>) <span class="keyword">FROM</span> vec_default;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 看大小：heap / TOAST / 總量分開看，不要只看 pg_total_relation_size</span></span><br><span class="line"><span class="keyword">SELECT</span> relname,</span><br><span class="line">       pg_size_pretty(pg_relation_size(oid))       <span class="keyword">AS</span> heap,</span><br><span class="line">       pg_size_pretty(pg_relation_size(reltoastrelid)) <span class="keyword">AS</span> toast,</span><br><span class="line">       pg_size_pretty(pg_total_relation_size(oid)) <span class="keyword">AS</span> total</span><br><span class="line"><span class="keyword">FROM</span> pg_class</span><br><span class="line"><span class="keyword">WHERE</span> relname <span class="keyword">IN</span> (<span class="string">&#x27;vec_default&#x27;</span>, <span class="string">&#x27;vec_plain&#x27;</span>, <span class="string">&#x27;half_plain&#x27;</span>);</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> pg_column_size(embedding) <span class="keyword">FROM</span> vec_default LIMIT <span class="number">1</span>;  <span class="comment">-- 預期 6152</span></span><br></pre></td></tr></table></figure>
+
+<p>判讀方式：<code>vec_default</code> 的 heap 應該很小、TOAST 很大；<code>vec_plain</code> 相反且 heap 約為列數乘以一頁；<code>half_plain</code> 的 heap 約為 <code>vec_plain</code> 的一半量級。若結果不是這樣，先查 <code>attstorage</code> 與實際維度，不要急著調索引。</p>
+<p>接著量查詢面。exact search（無索引）最能暴露 detoast 與平行掃描問題：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line">EXPLAIN (ANALYZE, BUFFERS)</span><br><span class="line"><span class="keyword">SELECT</span> id <span class="keyword">FROM</span> vec_default</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> embedding <span class="operator">&lt;=&gt;</span> (<span class="keyword">SELECT</span> embedding <span class="keyword">FROM</span> vec_default <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>)</span><br><span class="line">LIMIT <span class="number">10</span>;</span><br><span class="line"><span class="comment">-- 對 vec_plain / half_plain 各跑一次，比較 buffers 與是否出現 Gather / Parallel Seq Scan</span></span><br></pre></td></tr></table></figure>
+
+<p>再建 HNSW，量 recall 而不是只量速度。官方建議的 recall 量法是拿 approximate 結果跟 exact 結果比：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE</span> INDEX <span class="keyword">ON</span> half_plain <span class="keyword">USING</span> hnsw (embedding halfvec_cosine_ops);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- exact 基準（關掉 index scan）</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">SET</span> <span class="keyword">LOCAL</span> enable_indexscan <span class="operator">=</span> off;</span><br><span class="line"><span class="keyword">SELECT</span> id <span class="keyword">FROM</span> half_plain</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> embedding <span class="operator">&lt;=&gt;</span> (<span class="keyword">SELECT</span> embedding <span class="keyword">FROM</span> half_plain <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>)</span><br><span class="line">LIMIT <span class="number">10</span>;</span><br><span class="line"><span class="keyword">COMMIT</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- approximate：同查詢不關索引，兩份 id 清單重疊比例就是 recall@10 的近似觀察</span></span><br><span class="line"><span class="comment">-- hnsw.ef_search 預設 40，調高換 recall、付速度</span></span><br><span class="line"><span class="keyword">SET</span> hnsw.ef_search <span class="operator">=</span> <span class="number">100</span>;</span><br></pre></td></tr></table></figure>
+
+<p>實測要記錄的數字（待回填）：</p>
+<table>
+<thead>
+<tr>
+<th>指標</th>
+<th>vec_default</th>
+<th>vec_plain</th>
+<th>half_plain</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>heap &#x2F; TOAST 大小</td>
+<td>待回填</td>
+<td>待回填</td>
+<td>待回填</td>
+</tr>
+<tr>
+<td>exact search buffers 與耗時</td>
+<td>待回填</td>
+<td>待回填</td>
+<td>待回填</td>
+</tr>
+<tr>
+<td>HNSW 索引大小</td>
+<td>待回填</td>
+<td>待回填</td>
+<td>待回填</td>
+</tr>
+<tr>
+<td>recall@10（ef_search&#x3D;40 &#x2F; 100）</td>
+<td>待回填</td>
+<td>待回填</td>
+<td>待回填</td>
+</tr>
+</tbody></table>
+<h2 id="五、篩選條件吃掉結果：iterative-index-scan"><a href="#五、篩選條件吃掉結果：iterative-index-scan" class="headerlink" title="五、篩選條件吃掉結果：iterative index scan"></a>五、篩選條件吃掉結果：iterative index scan</h2><p>另一個「HNSW 之外」的常見症狀：查詢加了 <code>WHERE category_id = ?</code> 之後，<code>LIMIT 10</code> 只回來 3 列。原因是 HNSW 先依距離取候選、再套篩選，候選被篩掉就補不回來。pgvector 0.8 起有 iterative index scan：索引繼續往下掃，直到湊滿或碰到上限。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- pgvector 1.0 起 HNSW 預設啟用 iterative scan；</span></span><br><span class="line"><span class="comment">-- 較舊版本需手動開啟：</span></span><br><span class="line"><span class="keyword">SET</span> hnsw.iterative_scan <span class="operator">=</span> strict_order;   <span class="comment">-- 或 relaxed_order：容許輕微亂序，recall 較好</span></span><br><span class="line"><span class="keyword">SET</span> hnsw.max_scan_tuples <span class="operator">=</span> <span class="number">20000</span>;         <span class="comment">-- 預設 20000，防止無止境掃描</span></span><br></pre></td></tr></table></figure>
+
+<p>注意版本差異：1.0 把 HNSW iterative scan 改為預設開啟，官方同時警告，帶距離篩選的查詢（<code>WHERE embedding &lt;-&gt; ? &lt; 5 ORDER BY ... LIMIT</code>）可能因此變慢，建議改寫成 materialized CTE、先取最近鄰再在外層篩距離。升級前先盤點這種查詢形狀。篩選欄位本身也別忘了傳統手段：低選擇率用 B-tree 索引走 exact search、少數 distinct 值用 partial index、多租戶用 partition 隔離——這些官方都有範例，而且常常比調 HNSW 參數有效。</p>
+<h2 id="六、實務檢查清單"><a href="#六、實務檢查清單" class="headerlink" title="六、實務檢查清單"></a>六、實務檢查清單</h2><ol>
+<li>先算大小：<code>4 * dims + 8</code>（或 halfvec 的 <code>2 * dims + 8</code>），超過約 2 KB 就假設它在 TOAST 裡，用 <code>pg_relation_size(reltoastrelid)</code> 證實，不要猜。</li>
+<li>查 <code>attstorage</code>，確認欄位實際 storage 策略；高熵浮點陣列不要付壓縮嘗試的 CPU。</li>
+<li>表格優先考慮 <code>halfvec</code> 縮小 working set，但上線前用 exact vs approximate 量 recall@k，不接受「感覺沒差」。</li>
+<li>向量查詢是主要負載時評估 <code>STORAGE PLAIN</code>（常與 halfvec 搭配）；非向量欄位查詢&#x2F;更新佔比高時，PLAIN 的一頁一列代價可能更貴。</li>
+<li>3072 維以上：<code>vector</code> 建不了 HNSW（上限 2000），用 <code>halfvec</code>（上限 4000）或 binary quantization + re-rank。</li>
+<li><code>EXPLAIN (ANALYZE, BUFFERS)</code> 看 buffer 數，不只看耗時；exact search 沒走平行掃描時，先懷疑 planner 低估 out-of-line 大小。</li>
+<li>篩選後結果不足：確認 pgvector 版本與 <code>hnsw.iterative_scan</code> 設定，並評估 partial index &#x2F; partition。</li>
+<li>索引建置：先灌資料再建索引，<code>maintenance_work_mem</code> 給足讓圖在記憶體裡建（注意別把伺服器記憶體吃光），生產環境用 <code>CREATE INDEX CONCURRENTLY</code>。</li>
+</ol>
+<h2 id="結語"><a href="#結語" class="headerlink" title="結語"></a>結語</h2><p>pgvector 的效能問題有一半不在圖演算法，而在「向量住在哪裡」。1536 維向量是 6 KB 的大欄位，它與 TOAST、planner、buffer cache 的互動，決定了 HNSW 參數調得再好也救不回來的那部分成本。先把儲存組合選對、用自己的資料量 recall 與 buffers，再去調 <code>ef_search</code>，順序不要反過來。</p>
+<p>參考：<a target="_blank" rel="noopener" href="https://github.com/pgvector/pgvector">pgvector 官方文件</a>（Storing &#x2F; Performance &#x2F; Troubleshooting &#x2F; Reference 各節）。</p>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>： <a href="https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/">https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/</a> <br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-varlena-toast-deep-dive/" rel="bookmark">深入 PostgreSQL 變長度資料儲存：Varlena 與 TOAST 機制完整解析</a></div>
+        <div class="popular-posts-excerpt"><p>從 Varlena 三種 header 格式到 TOAST 切塊、compression、B-Tree 索引、storage strategy 與 detoast 流程,完整拆解 PostgreSQL 如何優雅地塞下 1GB 大欄位</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-pidstat-real-time-postgresql-backend-monitoring/" rel="bookmark">pg_pidstat: Real-Time Per-Backend CPU, Memory, and I/O Monitoring for PostgreSQL</a></div>
+        <div class="popular-posts-excerpt"><p>pg_pidstat is a Rust-based PostgreSQL extension that adds real-time per-backend CPU, memory, I/O, and context switch monitoring via a single SQL view.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgtuner-mcp-ai-powered-postgresql-performance/" rel="bookmark">AI-Powered PostgreSQL Performance Tuning with MCP - Introducing pgtuner_mcp</a></div>
+        <div class="popular-posts-excerpt"><p>pgtuner_mcp is an MCP server for AI-driven PostgreSQL performance analysis, tuning advice, and health checks from your development workflow</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-performance-troubleshooting-playbook/" rel="bookmark">PostgreSQL 效能調校實戰：從高 CPU、高記憶體到慢查詢的排查</a></div>
+        <div class="popular-posts-excerpt"><p>一套可實作的 PostgreSQL 效能排查：用 wait event、pg_stat_statements、EXPLAIN 由上而下定位高 CPU、高記憶體、慢查詢、鎖等待與表膨脹問題，每個症狀都附上可直接執行的 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
+        <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/map-theory/" rel="bookmark">資料庫查詢核心概念-地圖理論</a></div>
+        <div class="popular-posts-excerpt"><p>深入理解資料庫查詢優化器運作原理：用地圖理論解析 PostgreSQL 執行計畫生成機制，從 Parser、Planner 到 Executor，掌握統計資訊與成本估算，優化 SQL 查詢效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-migrator-online-postgresql-migration/" rel="bookmark">pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</a></div>
+        <div class="popular-posts-excerpt"><p>A hands-on guide to pg_dbmigrator, a Rust CLI for migrating PostgreSQL databases — covering offline dump/restore and the online logical-replication mode for near-zero-downtime cutovers.</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance-Tuning/" rel="tag"># Performance-Tuning</a>
+              <a href="/tags/pgvector/" rel="tag"># pgvector</a>
+              <a href="/tags/TOAST/" rel="tag"># TOAST</a>
+              <a href="/tags/HNSW/" rel="tag"># HNSW</a>
+              <a href="/tags/halfvec/" rel="tag"># halfvec</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-19-repack-concurrently-en/" rel="prev" title="PostgreSQL 19 REPACK: VACUUM FULL Without the Downtime — and What It Costs">
+      <i class="fa fa-chevron-left"></i> PostgreSQL 19 REPACK: VACUUM FULL Without the Downtime — and What It Costs
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E7%B4%A2%E5%BC%95%E5%BB%BA%E4%BA%86%EF%BC%8C%E9%82%84%E6%98%AF%E6%85%A2"><span class="nav-number">1.</span> <span class="nav-text">前言：索引建了，還是慢</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81%E5%85%88%E7%AE%97%E5%A4%A7%E5%B0%8F%EF%BC%9A%E5%90%91%E9%87%8F%E6%98%AF%E3%80%8C%E5%A4%A7%E6%AC%84%E4%BD%8D%E3%80%8D%EF%BC%8C%E4%B8%8D%E6%98%AF%E4%B8%80%E8%88%AC%E6%AC%84%E4%BD%8D"><span class="nav-number">2.</span> <span class="nav-text">一、先算大小：向量是「大欄位」，不是一般欄位</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81TOAST-%E5%B0%8D%E5%90%91%E9%87%8F%E6%9F%A5%E8%A9%A2%E7%9A%84%E4%B8%89%E5%80%8B%E9%9A%B1%E5%BD%A2%E7%A8%85"><span class="nav-number">3.</span> <span class="nav-text">二、TOAST 對向量查詢的三個隱形稅</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#1-detoast%EF%BC%9A%E6%AF%8F%E6%AC%A1%E7%A2%B0%E5%90%91%E9%87%8F%E9%83%BD%E8%A6%81%E5%A4%9A%E8%AE%80%E4%B8%80%E5%BC%B5%E8%A1%A8"><span class="nav-number">3.1.</span> <span class="nav-text">1. detoast：每次碰向量都要多讀一張表</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#2-planner-%E7%9C%8B%E4%B8%8D%E8%A6%8B-out-of-line-%E7%9A%84%E5%A4%A7%E5%B0%8F"><span class="nav-number">3.2.</span> <span class="nav-text">2. planner 看不見 out-of-line 的大小</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#3-%E5%A3%93%E7%B8%AE%E5%98%97%E8%A9%A6%E5%A4%9A%E5%8D%8A%E6%98%AF%E7%99%BD%E5%B7%A5"><span class="nav-number">3.3.</span> <span class="nav-text">3. 壓縮嘗試多半是白工</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81%E4%B8%89%E7%A8%AE%E5%84%B2%E5%AD%98%E7%B5%84%E5%90%88%EF%BC%8C%E4%BB%A3%E5%83%B9%E5%90%84%E5%9C%A8%E5%93%AA"><span class="nav-number">4.</span> <span class="nav-text">三、三種儲存組合，代價各在哪</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#vector-%E9%A0%90%E8%A8%AD-storage"><span class="nav-number">4.1.</span> <span class="nav-text">vector + 預設 storage</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#halfvec%EF%BC%9A%E5%85%88%E6%8A%8A-working-set-%E7%A0%8D%E5%8D%8A"><span class="nav-number">4.2.</span> <span class="nav-text">halfvec：先把 working set 砍半</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#STORAGE-PLAIN%EF%BC%9A%E6%8A%8A%E5%90%91%E9%87%8F%E5%A1%9E%E5%9B%9E-heap-page"><span class="nav-number">4.3.</span> <span class="nav-text">STORAGE PLAIN：把向量塞回 heap page</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81%E9%A9%97%E8%AD%89%E6%96%B9%E6%B3%95%EF%BC%9A%E8%87%AA%E5%B7%B1%E8%B7%91%EF%BC%8C%E4%B8%8D%E8%A6%81%E4%BF%A1%E5%88%A5%E4%BA%BA%E7%9A%84%E6%95%B8%E5%AD%97"><span class="nav-number">5.</span> <span class="nav-text">四、驗證方法：自己跑，不要信別人的數字</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E7%AF%A9%E9%81%B8%E6%A2%9D%E4%BB%B6%E5%90%83%E6%8E%89%E7%B5%90%E6%9E%9C%EF%BC%9Aiterative-index-scan"><span class="nav-number">6.</span> <span class="nav-text">五、篩選條件吃掉結果：iterative index scan</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">7.</span> <span class="nav-text">六、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E7%B5%90%E8%AA%9E"><span class="nav-number">8.</span> <span class="nav-text">結語</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">139</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">80</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">166</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">755k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">11:26</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/pgvector-toast-halfvec-hnsw/";
+    this.page.identifier = "pgvector-toast-halfvec-hnsw/";
+    this.page.title = "pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
