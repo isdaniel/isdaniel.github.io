@@ -4,7 +4,7 @@
   <subtitle>PostgreSQL internals, Rust extensions and performance work by Daniel Shih</subtitle>
   <link href="https://isdaniel.github.io/planet-postgresql/atom.xml" rel="self"/>
   <link href="https://isdaniel.github.io/"/>
-  <updated>2026-12-19T13:00:00.000Z</updated>
+  <updated>2026-12-21T11:00:00.000Z</updated>
   <id>https://isdaniel.github.io/planet-postgresql/</id>
   <author>
     <name>Daniel Shih</name>
@@ -15,9 +15,9 @@
     <link href="https://isdaniel.github.io/postgresql-19-repack-concurrently-en/"/>
     <id>https://isdaniel.github.io/postgresql-19-repack-concurrently-en/</id>
     <published>2026-12-19T07:00:00.000Z</published>
-    <updated>2026-12-19T13:00:00.000Z</updated>
+    <updated>2026-12-21T11:00:00.000Z</updated>
     <author><name>Daniel Shih</name></author>
-    <summary>PostgreSQL 19 adds REPACK. REPACK (CONCURRENTLY) rewrites a bloated table and returns space to the OS while reads and writes continue, taking only a brief ACCESS EXCLUSIVE lock at the final swap. Here is how it compares to VACUUM FULL, CLUSTER, and pg_repack, plus its limits and an upgrade checklist.</summary>
+    <summary>PostgreSQL 19 REPACK (CONCURRENTLY) rewrites a bloated table while reads/writes continue, brief ACCESS EXCLUSIVE lock at swap. Limits vs pg_repack.</summary>
     <content type="html">&lt;p&gt;Every long-lived PostgreSQL table eventually bloats: rows are updated and deleted, but the table file never shrinks. Until now, returning that space to the operating system meant &lt;code&gt;VACUUM FULL&lt;/code&gt; or &lt;code&gt;CLUSTER&lt;/code&gt; — both take an &lt;code&gt;ACCESS EXCLUSIVE&lt;/code&gt; lock, i.e. downtime — or the external &lt;code&gt;pg_repack&lt;/code&gt; extension, which works well but needs separate installation and triggers.&lt;/p&gt;
 &lt;p&gt;PostgreSQL 19 moves this into core with the new &lt;code&gt;REPACK&lt;/code&gt; command. &lt;code&gt;REPACK (CONCURRENTLY)&lt;/code&gt; rewrites the table while reads and writes continue, taking only a brief &lt;code&gt;ACCESS EXCLUSIVE&lt;/code&gt; lock for the final file swap.&lt;/p&gt;
 &lt;p&gt;This post covers where bloat comes from, how REPACK compares to the older tools, its syntax and limits, and a runnable script to create bloat and reclaim it. Measured numbers are left blank until I run it on a local PG19 instance — the method and how to read the results come first.&lt;/p&gt;
@@ -153,9 +153,9 @@
     <link href="https://isdaniel.github.io/pg-migrator-online-postgresql-migration/"/>
     <id>https://isdaniel.github.io/pg-migrator-online-postgresql-migration/</id>
     <published>2026-05-03T16:00:00.000Z</published>
-    <updated>2026-12-18T10:00:00.000Z</updated>
+    <updated>2026-12-21T11:00:00.000Z</updated>
     <author><name>Daniel Shih</name></author>
-    <summary>A hands-on guide to pg_dbmigrator, a Rust CLI for migrating PostgreSQL databases — covering offline dump/restore and the online logical-replication mode for near-zero-downtime cutovers.</summary>
+    <summary>pg_dbmigrator is a Rust CLI for PostgreSQL migration: offline dump/restore and near-zero-downtime online mode via logical replication. Hands-on guide.</summary>
     <content type="html">&lt;h1 id=&quot;pg-dbmigrator-Near-Zero-Downtime-PostgreSQL-Migration-with-Online-Mode&quot;&gt;&lt;a href=&quot;#pg-dbmigrator-Near-Zero-Downtime-PostgreSQL-Migration-with-Online-Mode&quot; class=&quot;headerlink&quot; title=&quot;pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode&quot;&gt;&lt;/a&gt;pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode&lt;/h1&gt;&lt;p&gt;&lt;a target=&quot;_blank&quot; rel=&quot;noopener&quot; href=&quot;https://github.com/isdaniel/pg_dbmigrator&quot;&gt;pg_dbmigrator&lt;/a&gt; is a Rust-based CLI and library for moving PostgreSQL databases between two endpoints. It supports two strategies under one tool:&lt;/p&gt;
 &lt;ul&gt;
 &lt;li&gt;&lt;strong&gt;Offline mode&lt;/strong&gt; — a one-shot &lt;code&gt;pg_dump&lt;/code&gt; → &lt;code&gt;pg_restore&lt;/code&gt;, suitable for maintenance windows.&lt;/li&gt;
