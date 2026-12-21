@@ -1,0 +1,757 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="PostgreSQL 18 兩個改變讀取路徑的機制：AIO 讓 backend 一次排入多個 read（io_method&#x3D;worker&#x2F;io_uring&#x2F;sync、effective_io_concurrency 預設 16、pg_aios 觀測），skip scan 讓複合 B-tree 在缺前導欄條件時逐一 distinct 值搜尋。本文拆機制、邊界與取捨，附可重現 SQL；效能數字待實測回">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL 18 深度解析：非同步 I&#x2F;O（AIO）與 B-tree Skip Scan 如何改變讀取路徑">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="PostgreSQL 18 兩個改變讀取路徑的機制：AIO 讓 backend 一次排入多個 read（io_method&#x3D;worker&#x2F;io_uring&#x2F;sync、effective_io_concurrency 預設 16、pg_aios 觀測），skip scan 讓複合 B-tree 在缺前導欄條件時逐一 distinct 值搜尋。本文拆機制、邊界與取捨，附可重現 SQL；效能數字待實測回">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-18-async-io-skip-scan-deep-dive.png">
+<meta property="article:published_time" content="2026-12-21T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-21T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="B-tree">
+<meta property="article:tag" content="EXPLAIN">
+<meta property="article:tag" content="Performance-Tuning">
+<meta property="article:tag" content="PostgreSQL">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-18-async-io-skip-scan-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL 18 深度解析：非同步 I/O（AIO）與 B-tree Skip Scan 如何改變讀取路徑 | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL 18,async IO,AIO,io_method,io_workers,io_uring,effective_io_concurrency,pg_aios,skip scan,B-tree,Index Searches,multicolumn index">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/"},"headline":"PostgreSQL 18 深度解析：非同步 I/O（AIO）與 B-tree Skip Scan 如何改變讀取路徑","description":"PostgreSQL 18 兩個改變讀取路徑的機制：AIO 讓 backend 一次排入多個 read（io_method=worker/io_uring/sync、effective_io_concurrency 預設 16、pg_aios 觀測），skip scan 讓複合 B-tree 在缺前導欄條件時逐一 distinct 值搜尋。本文拆機制、邊界與取捨，附可重現 SQL；效能數字待實測回","datePublished":"2026-12-21T01:16:00.000Z","dateModified":"2026-12-21T01:16:00.000Z","wordCount":2850,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL 18,async IO,AIO,io_method,io_workers,io_uring,effective_io_concurrency,pg_aios,skip scan,B-tree,Index Searches,multicolumn index","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-18-async-io-skip-scan-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Performance-Tuning","item":"https://isdaniel.github.io/categories/PostgreSQL/Performance-Tuning/"},{"@type":"ListItem","position":4,"name":"PostgreSQL 18 深度解析：非同步 I/O（AIO）與 B-tree Skip Scan 如何改變讀取路徑","item":"https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">167</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">80</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">140</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL 18 深度解析：非同步 I/O（AIO）與 B-tree Skip Scan 如何改變讀取路徑
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-21 09:16:00" datetime="2026-12-21T09:16:00+08:00">2026-12-21</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Performance-Tuning/" rel="index"><span>Performance-Tuning</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-18-async-io-skip-scan-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-18-async-io-skip-scan-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>6.3k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>6 分鐘</span>
+            </span>
+            <div class="post-description">PostgreSQL 18 兩個改變讀取路徑的機制：AIO 讓 backend 一次排入多個 read（io_method=worker/io_uring/sync、effective_io_concurrency 預設 16、pg_aios 觀測），skip scan 讓複合 B-tree 在缺前導欄條件時逐一 distinct 值搜尋。本文拆機制、邊界與取捨，附可重現 SQL；效能數字待實測回填，不編造 benchmark。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-18-async-io-skip-scan-deep-dive.png">
+        </div>
+        <h2 id="前言：升級到-18，計畫沒變、速度變了，先別急著歸功"><a href="#前言：升級到-18，計畫沒變、速度變了，先別急著歸功" class="headerlink" title="前言：升級到 18，計畫沒變、速度變了，先別急著歸功"></a>前言：升級到 18，計畫沒變、速度變了，先別急著歸功</h2><p>PostgreSQL 18（2025-09-25 發布）有兩個不寫在 SQL 裡、卻直接改變讀取路徑的機制：**非同步 I&#x2F;O 子系統（AIO）**與 <strong>B-tree skip scan</strong>。前者改變「backend 怎麼等磁碟」，後者改變「複合索引缺前導欄條件時還能不能用」。兩者共同的陷阱是：它們預設就開著（或由 planner 自動選），所以升級後變快或變慢，你在 <code>EXPLAIN</code> 裡不一定看得出原因——除非你知道要看哪一行、查哪個 view。</p>
+<p>這篇把兩個機制拆到參數與執行層級：AIO 的三種 <code>io_method</code> 差在哪、<code>effective_io_concurrency</code> 預設從 1 變 16 的意義、哪些操作吃得到 AIO、哪些吃不到；skip scan 在 nbtree 裡實際做了什麼改寫、什麼基數下 planner 才會選、<code>Index Searches</code> 怎麼讀。效能排查的整體方法見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>，索引基礎見 <a href="/dbindex-1/">資料庫索引深入</a> 與 <a href="/join-index-improve/">Join 與索引改善</a>，成本參數的背景見 <a href="/postgresql-cost-factor-tuning/">postgresql 執行計畫重要因子 (成本因子調教)</a>；更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>。</p>
+<p>先講結論，後面再證明：</p>
+<ul>
+<li>AIO 在 18 只加速<strong>讀取</strong>路徑：sequential scan、bitmap heap scan、vacuum（含 ANALYZE 的 block sampling）。寫入、checkpoint、WAL 不在範圍內。</li>
+<li><code>io_method</code> 預設 <code>worker</code>（3 個 I&#x2F;O worker process），只能在 server 啟動時設定，reload 改不了；<code>io_uring</code> 需要以 liburing 編譯的 build，不是改個參數就有。</li>
+<li>Skip scan 不是「前導欄不重要了」：它等於對前導欄每個 distinct 值各做一次 index search。前導欄基數低時大勝，基數高時 planner 會自己放棄——欄位順序的設計原則沒有被廢除，只是多了一個緩衝。</li>
+</ul>
+<h2 id="一、AIO-解決的問題：backend-一次只能等一個-read"><a href="#一、AIO-解決的問題：backend-一次只能等一個-read" class="headerlink" title="一、AIO 解決的問題：backend 一次只能等一個 read"></a>一、AIO 解決的問題：backend 一次只能等一個 read</h2><p>在 18 之前，PostgreSQL 的讀取模型本質上是同步的：backend 需要一個不在 shared_buffers 的 page，就發出 read、等它完成、處理、再要下一頁。<code>effective_io_concurrency</code> 與 <code>posix_fadvise</code> 的 prefetch 是舊時代的緩解手段——先告訴 OS「等一下會讀這些」，但 backend 本身仍然逐頁等待，儲存裝置的並行能力（尤其 NVMe 的 queue depth）用不滿。掃描越長、cache miss 越多，這個「一問一答」的延遲就越直接變成查詢時間。</p>
+<p>18 的 AIO 子系統把模型改成：backend 把多個 read request <strong>排入佇列</strong>，繼續執行，等真正需要資料時再收割完成結果。官方發布說明對它的定位很明確：讓多個 I&#x2F;O request 並行發出，sequential scan、bitmap heap scan、vacuum 這類「要讀很多頁」的路徑受益。這也是為什麼它對點查（primary key lookup，一次一頁）幾乎無感——那裡沒有「很多頁可以排隊」。</p>
+<h2 id="二、三種-io-method：同一個佇列，三種執行者"><a href="#二、三種-io-method：同一個佇列，三種執行者" class="headerlink" title="二、三種 io_method：同一個佇列，三種執行者"></a>二、三種 io_method：同一個佇列，三種執行者</h2><p>佇列怎麼被執行，由 <code>io_method</code> 決定，三個值在官方文件（<a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-IO-METHOD">Resource Consumption</a>）定義得很乾淨：</p>
+<table>
+<thead>
+<tr>
+<th><code>io_method</code></th>
+<th>執行方式</th>
+<th>前提</th>
+<th>取捨</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>worker</code>（預設）</td>
+<td>backend 把 request 放進 shared memory，由專職 I&#x2F;O worker process 代為讀取</td>
+<td>無特殊前提，跨平台</td>
+<td>多一跳 process 間交接；worker 數（<code>io_workers</code>，預設 3）是全域共用池</td>
+</tr>
+<tr>
+<td><code>io_uring</code></td>
+<td>backend 直接透過 Linux io_uring 的 submission&#x2F;completion ring 送出與收割</td>
+<td>Linux，且 PostgreSQL 以 <code>--with-liburing</code>（Meson 為 <code>-Dliburing</code>）編譯；kernel 與容器 runtime 需允許 io_uring syscall</td>
+<td>少一跳，但部署條件最嚴；容器預設 seccomp profile 可能直接擋下</td>
+</tr>
+<tr>
+<td><code>sync</code></td>
+<td>AIO-eligible 的 I&#x2F;O 改以同步方式執行</td>
+<td>無</td>
+<td>等於回到 17 的行為；用途是對照組與事故排除，不是效能選項</td>
+</tr>
+</tbody></table>
+<p>三個實務上最容易踩的點：</p>
+<ol>
+<li><strong><code>io_method</code> 只能在 server 啟動時設定。</strong> 改 <code>postgresql.conf</code> 後 reload 不會生效，<code>SHOW io_method</code> 還是舊值——排查「我明明改了為什麼沒變」時先查這個。</li>
+<li><strong><code>io_uring</code> 是編譯期選項。</strong> 先用 <code>pg_config --configure</code> 確認 build 有沒有 liburing，再談 kernel 版本；託管服務（RDS、Cloud SQL 等）由供應商決定，你通常改不了。</li>
+<li><strong><code>io_workers</code> 只在 <code>worker</code> 模式有意義</strong>，而且是全 instance 共用的池：很多 backend 同時做大掃描時，3 個 worker 可能成為排隊點。調高之前先用下面的觀測方法確認它真的是瓶頸。版本注意：PostgreSQL 19 起 <code>io_workers</code> 被 <code>io_min_workers</code>&#x2F;<code>io_max_workers</code> 的自動調整取代，跨版本抄設定檔時要留意。</li>
+</ol>
+<h2 id="三、effective-io-concurrency-預設-1-→-16：這才是多數人實際感受到的變化"><a href="#三、effective-io-concurrency-預設-1-→-16：這才是多數人實際感受到的變化" class="headerlink" title="三、effective_io_concurrency 預設 1 → 16：這才是多數人實際感受到的變化"></a>三、effective_io_concurrency 預設 1 → 16：這才是多數人實際感受到的變化</h2><p>AIO 上線的同時，<code>effective_io_concurrency</code> 的預設值從 1 提高到 16（範圍 1–1000，設 0 表示不發出非同步 request），<code>maintenance_io_concurrency</code> 同樣預設 16。這個參數決定單一 session 嘗試同時保持多少個 I&#x2F;O 在飛——也就是佇列的寬度。</p>
+<p>這裡有個判讀上的陷阱：<strong>升級後掃描變快，可能只是預設值變了，不代表你的儲存需要 16。</strong> 反過來，在慢速或高延遲儲存（網路磁碟、忙碌的雲端 volume）上，16 個並行 read 也可能把延遲放大成排隊。正確做法是把它當實驗變數：在同一份資料、同一條查詢上比較 1 &#x2F; 16 &#x2F; 32，冷熱 cache 分開量，並記錄 <code>EXPLAIN (ANALYZE, BUFFERS)</code> 的 read 數量確認讀的是同一批頁。量測數字待實測回填（TBD），本文不編造 benchmark；可跑的腳本在第六節。</p>
+<p>另一個邊界：AIO 只處理<strong>讀</strong>。checkpoint 寫出、background writer、WAL fsync 都不是 AIO 路徑。如果你的瓶頸是寫入延遲或 checkpoint 抖動，調 <code>io_method</code> 不會救你，要回到 <a href="/postgresql-autovacuum/">Postgresql AutoVacuum 介紹</a> 與 checkpoint 參數那條線。</p>
+<h2 id="四、怎麼觀測：pg-aios-與-pg-stat-io"><a href="#四、怎麼觀測：pg-aios-與-pg-stat-io" class="headerlink" title="四、怎麼觀測：pg_aios 與 pg_stat_io"></a>四、怎麼觀測：pg_aios 與 pg_stat_io</h2><p>18 新增 <code>pg_aios</code> view，顯示目前正在進行的非同步 I&#x2F;O handle。掃描跑到一半時另開 session 查它，可以直接回答「AIO 到底有沒有在動」：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 先確認自己跑的是什麼</span></span><br><span class="line"><span class="keyword">SHOW</span> server_version;</span><br><span class="line"><span class="keyword">SHOW</span> io_method;</span><br><span class="line"><span class="keyword">SELECT</span> name, setting, unit, context</span><br><span class="line"><span class="keyword">FROM</span> pg_settings</span><br><span class="line"><span class="keyword">WHERE</span> name <span class="keyword">IN</span> (<span class="string">&#x27;io_method&#x27;</span>, <span class="string">&#x27;io_workers&#x27;</span>,</span><br><span class="line">               <span class="string">&#x27;effective_io_concurrency&#x27;</span>, <span class="string">&#x27;maintenance_io_concurrency&#x27;</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 掃描進行中，另一個 session 觀察在飛的 AIO</span></span><br><span class="line"><span class="keyword">SELECT</span> pid, io_worker_pid, operation, off, length, target</span><br><span class="line"><span class="keyword">FROM</span> pg_aios;</span><br></pre></td></tr></table></figure>
+
+<p>判讀方式：<code>io_method = worker</code> 時應該看到 <code>io_worker_pid</code> 有值；完全查不到列，可能是掃描太小（全在 cache）、<code>effective_io_concurrency = 0</code>，或你查的時機掃描已結束。長期趨勢則看 <code>pg_stat_io</code>，依 backend type 與 context 分開讀寫計數，避免把 autovacuum 的讀算到查詢頭上。</p>
+<h2 id="五、Skip-scan：把「缺前導欄」改寫成一串等值搜尋"><a href="#五、Skip-scan：把「缺前導欄」改寫成一串等值搜尋" class="headerlink" title="五、Skip scan：把「缺前導欄」改寫成一串等值搜尋"></a>五、Skip scan：把「缺前導欄」改寫成一串等值搜尋</h2><p>傳統規則你一定背過：複合 B-tree <code>(a, b)</code>，查詢只給 <code>WHERE b = ?</code> 時索引幫不上忙，因為 B-tree 先依 <code>a</code> 排序，<code>b</code> 的值散落在每個 <code>a</code> 區段裡。官方文件的精確表述是：前導欄的等值條件（加上第一個非等值欄的不等式）限定掃描範圍，右邊欄位的條件只能在索引內過濾、省下 heap 存取，不保證縮小掃描範圍。</p>
+<p>18 的 skip scan 沒有推翻這條規則，它在 nbtree 內部做了一個改寫：把 <code>WHERE b = 5</code> 展開成概念上的</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">WHERE</span> a <span class="operator">=</span> <span class="keyword">ANY</span> (<span class="operator">&lt;</span>索引中每個可能的 a 值<span class="operator">&gt;</span>) <span class="keyword">AND</span> b <span class="operator">=</span> <span class="number">5</span></span><br></pre></td></tr></table></figure>
+
+<p>這些 <code>a</code> 值不是先全部物化成陣列，而是掃描推進時<strong>按需產生</strong>（skip array）：對每個 distinct 的 <code>a</code>，直接 descend 到 <code>(a, b = 5)</code> 的位置讀取命中的 leaf entries，再跳到下一個 <code>a</code>，中間整段 leaf pages 直接跳過。所以成本模型很直白：<strong>大約每個 distinct 前導值一次 index search</strong>。<code>a</code> 是 status 這種個位數基數時，這是幾次搜尋換掉一次全表掃描；<code>a</code> 是 tenant_id 且有上萬個 distinct 值時，這是上萬次搜尋，planner 成本估算會自己選 seq scan——官方文件也明講，只在前導欄 distinct 值少到「預期能跳過大部分索引」時才會採用。</p>
+<p>驗證與判讀靠 18 新增的 <code>Index Searches</code>（<code>EXPLAIN ANALYZE</code> 在 index scan node 下報告搜尋次數）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 可重現範例：低基數前導欄</span></span><br><span class="line"><span class="keyword">CREATE TABLE</span> orders_demo (</span><br><span class="line">    id          <span class="type">bigint</span> GENERATED ALWAYS <span class="keyword">AS</span> <span class="keyword">IDENTITY</span>,</span><br><span class="line">    status      text <span class="keyword">NOT NULL</span>,</span><br><span class="line">    customer_id <span class="type">bigint</span> <span class="keyword">NOT NULL</span>,</span><br><span class="line">    payload     text</span><br><span class="line">);</span><br><span class="line"><span class="keyword">INSERT INTO</span> orders_demo (status, customer_id, payload)</span><br><span class="line"><span class="keyword">SELECT</span> (<span class="keyword">ARRAY</span>[<span class="string">&#x27;new&#x27;</span>,<span class="string">&#x27;paid&#x27;</span>,<span class="string">&#x27;shipped&#x27;</span>,<span class="string">&#x27;done&#x27;</span>,<span class="string">&#x27;cancelled&#x27;</span>])[<span class="number">1</span> <span class="operator">+</span> (g <span class="operator">%</span> <span class="number">5</span>)],</span><br><span class="line">       (g <span class="operator">*</span> <span class="number">7919</span>) <span class="operator">%</span> <span class="number">50000</span>,</span><br><span class="line">       repeat(<span class="string">&#x27;x&#x27;</span>, <span class="number">100</span>)</span><br><span class="line"><span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">500000</span>) <span class="keyword">AS</span> g;</span><br><span class="line"><span class="keyword">CREATE</span> INDEX orders_demo_status_customer_idx</span><br><span class="line">    <span class="keyword">ON</span> orders_demo (status, customer_id);</span><br><span class="line">ANALYZE orders_demo;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 只給第二欄：18 應出現 Index Scan 且 Index Searches 約等於 status 的 distinct 數</span></span><br><span class="line">EXPLAIN (ANALYZE, BUFFERS)</span><br><span class="line"><span class="keyword">SELECT</span> id, status <span class="keyword">FROM</span> orders_demo <span class="keyword">WHERE</span> customer_id <span class="operator">=</span> <span class="number">4242</span>;</span><br></pre></td></tr></table></figure>
+
+<p>判讀三件事：有沒有走 index scan、<code>Index Searches</code> 是不是接近 distinct 數（多出來的通常是邊界搜尋）、buffers 讀取量跟 seq scan 方案差多少。若 planner 仍選 seq scan，先查前導欄實際基數（<code>SELECT count(DISTINCT status) FROM orders_demo;</code>）與統計是否新鮮，不要先懷疑功能沒開——skip scan 沒有開關，它是 planner 成本選擇的一部分。</p>
+<p>取捨面要講清楚：skip scan 讓「為了第二欄多建一個索引」在低基數前導欄情境下可能變成冗餘，但<strong>不要因此就刪索引或亂排欄位順序</strong>。高頻查詢的欄位仍應放前導；skip scan 是緩衝，不是設計原則的替代品。刪索引前用真實資料分佈跑上面的驗證，並觀察一段時間的 <code>pg_stat_user_indexes</code>。</p>
+<h2 id="六、可重現驗證腳本（數字待實測回填）"><a href="#六、可重現驗證腳本（數字待實測回填）" class="headerlink" title="六、可重現驗證腳本（數字待實測回填）"></a>六、可重現驗證腳本（數字待實測回填）</h2><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- AIO 對照：同一條掃描在不同佇列寬度下的表現</span></span><br><span class="line"><span class="comment">-- 注意：io_method 需重啟才能改，這裡只調 session 層的 effective_io_concurrency</span></span><br><span class="line"><span class="keyword">SET</span> effective_io_concurrency <span class="operator">=</span> <span class="number">1</span>;</span><br><span class="line">EXPLAIN (ANALYZE, BUFFERS) <span class="keyword">SELECT</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> orders_demo <span class="keyword">WHERE</span> payload <span class="keyword">LIKE</span> <span class="string">&#x27;%x%&#x27;</span>;</span><br><span class="line"><span class="keyword">SET</span> effective_io_concurrency <span class="operator">=</span> <span class="number">16</span>;</span><br><span class="line">EXPLAIN (ANALYZE, BUFFERS) <span class="keyword">SELECT</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> orders_demo <span class="keyword">WHERE</span> payload <span class="keyword">LIKE</span> <span class="string">&#x27;%x%&#x27;</span>;</span><br><span class="line"><span class="keyword">SET</span> effective_io_concurrency <span class="operator">=</span> <span class="number">0</span>;  <span class="comment">-- 關閉非同步 request 作為對照組</span></span><br><span class="line">EXPLAIN (ANALYZE, BUFFERS) <span class="keyword">SELECT</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> orders_demo <span class="keyword">WHERE</span> payload <span class="keyword">LIKE</span> <span class="string">&#x27;%x%&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p>實測時固定三件事：資料量（表要大到超出 cache，否則量到的是記憶體）、cache 狀態（每組之間是否重啟或用不同資料）、並行度（單 session 與多 session 結果會不同，<code>io_workers</code> 是共用池）。本文的效能數字欄位留 TBD，等在目標環境實測後回填，不引用他人的 benchmark 當自己的結論。</p>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> <code>SHOW io_method</code> 確認實際生效值；改過設定檔但沒重啟等於沒改。</li>
+<li><input disabled="" type="checkbox"> 想用 <code>io_uring</code> 前，先 <code>pg_config --configure</code> 確認 liburing 編譯支援，再確認容器 seccomp 與 kernel 允許。</li>
+<li><input disabled="" type="checkbox"> 升級後掃描速度變化，先分清是 AIO 本身還是 <code>effective_io_concurrency</code> 預設 1→16 的效果，用 0&#x2F;1&#x2F;16 對照組驗證。</li>
+<li><input disabled="" type="checkbox"> 瓶頸在寫入、checkpoint、WAL 時不要調 AIO——那不是它的路徑。</li>
+<li><input disabled="" type="checkbox"> 大掃描期間查 <code>pg_aios</code> 確認 AIO 有在飛；長期趨勢看 <code>pg_stat_io</code> 並分 backend type。</li>
+<li><input disabled="" type="checkbox"> 複合索引缺前導欄查詢，用 <code>EXPLAIN (ANALYZE, BUFFERS)</code> 看 <code>Index Searches</code> 是否接近前導欄 distinct 數。</li>
+<li><input disabled="" type="checkbox"> 前導欄基數高時不要期待 skip scan；高頻查詢欄位仍放前導，刪「冗餘」索引前先用真實分佈驗證。</li>
+<li><input disabled="" type="checkbox"> 跨 18&#x2F;19 抄設定時注意 <code>io_workers</code> 在 19 被 <code>io_min_workers</code>&#x2F;<code>io_max_workers</code> 取代。</li>
+</ul>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/release-18.html">PostgreSQL 18 Release Notes</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-resource.html#GUC-IO-METHOD">Resource Consumption（io_method &#x2F; io_workers &#x2F; effective_io_concurrency）</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/indexes-multicolumn.html">Multicolumn Indexes（skip scan 說明）</a></li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/">https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-performance-troubleshooting-playbook/" rel="bookmark">PostgreSQL 效能調校實戰：從高 CPU、高記憶體到慢查詢的排查</a></div>
+        <div class="popular-posts-excerpt"><p>一套可實作的 PostgreSQL 效能排查：用 wait event、pg_stat_statements、EXPLAIN 由上而下定位高 CPU、高記憶體、慢查詢、鎖等待與表膨脹問題，每個症狀都附上可直接執行的 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-pidstat-real-time-postgresql-backend-monitoring/" rel="bookmark">pg_pidstat: Real-Time Per-Backend CPU, Memory, and I/O Monitoring for PostgreSQL</a></div>
+        <div class="popular-posts-excerpt"><p>pg_pidstat is a Rust-based PostgreSQL extension that adds real-time per-backend CPU, memory, I/O, and context switch monitoring via a single SQL view.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgtuner-mcp-ai-powered-postgresql-performance/" rel="bookmark">AI-Powered PostgreSQL Performance Tuning with MCP - Introducing pgtuner_mcp</a></div>
+        <div class="popular-posts-excerpt"><p>pgtuner_mcp is an MCP server for AI-driven PostgreSQL performance analysis, tuning advice, and health checks from your development workflow</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgvector-toast-halfvec-hnsw/" rel="bookmark">pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN</a></div>
+        <div class="popular-posts-excerpt"><p>1536 維 vector 佔 6152 bytes，早就超過 TOAST 閾值。本文從儲存大小、detoast、planner 成本估算一路拆到 halfvec 與 STORAGE PLAIN 的取捨，附可重現 SQL 與 recall 驗證方法；效能數字待實測回填，不編造 benchmark。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-varlena-toast-deep-dive/" rel="bookmark">深入 PostgreSQL 變長度資料儲存：Varlena 與 TOAST 機制完整解析</a></div>
+        <div class="popular-posts-excerpt"><p>從 Varlena 三種 header 格式到 TOAST 切塊、compression、B-Tree 索引、storage strategy 與 detoast 流程,完整拆解 PostgreSQL 如何優雅地塞下 1GB 大欄位</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
+        <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/map-theory/" rel="bookmark">資料庫查詢核心概念-地圖理論</a></div>
+        <div class="popular-posts-excerpt"><p>深入理解資料庫查詢優化器運作原理：用地圖理論解析 PostgreSQL 執行計畫生成機制，從 Parser、Planner 到 Executor，掌握統計資訊與成本估算，優化 SQL 查詢效能</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance-Tuning/" rel="tag"># Performance-Tuning</a>
+              <a href="/tags/B-tree/" rel="tag"># B-tree</a>
+              <a href="/tags/EXPLAIN/" rel="tag"># EXPLAIN</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/pgvector-toast-halfvec-hnsw/" rel="prev" title="pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN">
+      <i class="fa fa-chevron-left"></i> pgvector 向量為什麼慢？HNSW 之外，先看 TOAST、halfvec 與 STORAGE PLAIN
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E5%8D%87%E7%B4%9A%E5%88%B0-18%EF%BC%8C%E8%A8%88%E7%95%AB%E6%B2%92%E8%AE%8A%E3%80%81%E9%80%9F%E5%BA%A6%E8%AE%8A%E4%BA%86%EF%BC%8C%E5%85%88%E5%88%A5%E6%80%A5%E8%91%97%E6%AD%B8%E5%8A%9F"><span class="nav-number">1.</span> <span class="nav-text">前言：升級到 18，計畫沒變、速度變了，先別急著歸功</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81AIO-%E8%A7%A3%E6%B1%BA%E7%9A%84%E5%95%8F%E9%A1%8C%EF%BC%9Abackend-%E4%B8%80%E6%AC%A1%E5%8F%AA%E8%83%BD%E7%AD%89%E4%B8%80%E5%80%8B-read"><span class="nav-number">2.</span> <span class="nav-text">一、AIO 解決的問題：backend 一次只能等一個 read</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81%E4%B8%89%E7%A8%AE-io-method%EF%BC%9A%E5%90%8C%E4%B8%80%E5%80%8B%E4%BD%87%E5%88%97%EF%BC%8C%E4%B8%89%E7%A8%AE%E5%9F%B7%E8%A1%8C%E8%80%85"><span class="nav-number">3.</span> <span class="nav-text">二、三種 io_method：同一個佇列，三種執行者</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81effective-io-concurrency-%E9%A0%90%E8%A8%AD-1-%E2%86%92-16%EF%BC%9A%E9%80%99%E6%89%8D%E6%98%AF%E5%A4%9A%E6%95%B8%E4%BA%BA%E5%AF%A6%E9%9A%9B%E6%84%9F%E5%8F%97%E5%88%B0%E7%9A%84%E8%AE%8A%E5%8C%96"><span class="nav-number">4.</span> <span class="nav-text">三、effective_io_concurrency 預設 1 → 16：這才是多數人實際感受到的變化</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81%E6%80%8E%E9%BA%BC%E8%A7%80%E6%B8%AC%EF%BC%9Apg-aios-%E8%88%87-pg-stat-io"><span class="nav-number">5.</span> <span class="nav-text">四、怎麼觀測：pg_aios 與 pg_stat_io</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81Skip-scan%EF%BC%9A%E6%8A%8A%E3%80%8C%E7%BC%BA%E5%89%8D%E5%B0%8E%E6%AC%84%E3%80%8D%E6%94%B9%E5%AF%AB%E6%88%90%E4%B8%80%E4%B8%B2%E7%AD%89%E5%80%BC%E6%90%9C%E5%B0%8B"><span class="nav-number">6.</span> <span class="nav-text">五、Skip scan：把「缺前導欄」改寫成一串等值搜尋</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E9%A9%97%E8%AD%89%E8%85%B3%E6%9C%AC%EF%BC%88%E6%95%B8%E5%AD%97%E5%BE%85%E5%AF%A6%E6%B8%AC%E5%9B%9E%E5%A1%AB%EF%BC%89"><span class="nav-number">7.</span> <span class="nav-text">六、可重現驗證腳本（數字待實測回填）</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">140</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">80</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">167</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">763k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">11:33</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-18-async-io-skip-scan-deep-dive/";
+    this.page.identifier = "postgresql-18-async-io-skip-scan-deep-dive/";
+    this.page.title = "PostgreSQL 18 深度解析：非同步 I/O（AIO）與 B-tree Skip Scan 如何改變讀取路徑";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
