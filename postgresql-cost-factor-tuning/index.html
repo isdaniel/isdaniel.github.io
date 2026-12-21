@@ -32,7 +32,7 @@
 <meta property="og:locale" content="zh_TW">
 <meta property="og:image" content="https://i.imgur.com/ZAs54l8.png">
 <meta property="article:published_time" content="2021-10-17T12:30:11.000Z">
-<meta property="article:modified_time" content="2021-10-17T12:30:11.000Z">
+<meta property="article:modified_time" content="2026-12-20T16:00:00.000Z">
 <meta property="article:author" content="Daniel Shih">
 <meta property="article:tag" content="Database">
 <meta property="article:tag" content="PostgreSQL">
@@ -121,8 +121,8 @@
      crossorigin="anonymous"></script>
   <meta name="google-adsense-account" content="ca-pub-9964202165342528">
 
-<meta name="keywords" content="DataBase,Tuning,postgresql,cost">
-<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-cost-factor-tuning/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-cost-factor-tuning/"},"headline":"postgresql 執行計畫重要因子 (成本因子調教)","description":"深入解析 PostgreSQL 成本因子調教，了解 query optimizer 如何透過 seq_page_cost、random_page_cost 等參數選擇最佳執行計畫，搭配 Linux systemtap 實測分析效能差異","datePublished":"2021-10-17T12:30:11.000Z","dateModified":"2021-10-17T12:30:11.000Z","wordCount":4048,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-cost-factor-tuning/","inLanguage":"zh-Hant-TW","articleSection":"Tuning","keywords":"DataBase,Tuning,postgresql,cost","image":{"@type":"ImageObject","url":"https://i.imgur.com/ZAs54l8.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"Tuning","item":"https://isdaniel.github.io/categories/Tuning/"},{"@type":"ListItem","position":3,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/Tuning/PostgreSQL/"},{"@type":"ListItem","position":4,"name":"postgresql 執行計畫重要因子 (成本因子調教)","item":"https://isdaniel.github.io/postgresql-cost-factor-tuning/"}]}]}</script>
+<meta name="keywords" content="DataBase,Tuning,postgresql,cost,random_page_cost,seq_page_cost,effective_cache_size,SSD">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-cost-factor-tuning/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-cost-factor-tuning/"},"headline":"postgresql 執行計畫重要因子 (成本因子調教)","description":"深入解析 PostgreSQL 成本因子調教，了解 query optimizer 如何透過 seq_page_cost、random_page_cost 等參數選擇最佳執行計畫，搭配 Linux systemtap 實測分析效能差異","datePublished":"2021-10-17T12:30:11.000Z","dateModified":"2026-12-20T16:00:00.000Z","wordCount":4627,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-cost-factor-tuning/","inLanguage":"zh-Hant-TW","articleSection":"Tuning","keywords":"DataBase,Tuning,postgresql,cost,random_page_cost,seq_page_cost,effective_cache_size,SSD","image":{"@type":"ImageObject","url":"https://i.imgur.com/ZAs54l8.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"Tuning","item":"https://isdaniel.github.io/categories/Tuning/"},{"@type":"ListItem","position":3,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/Tuning/PostgreSQL/"},{"@type":"ListItem","position":4,"name":"postgresql 執行計畫重要因子 (成本因子調教)","item":"https://isdaniel.github.io/postgresql-cost-factor-tuning/"}]}]}</script>
 </head>
 
 <body itemscope itemtype="http://schema.org/WebPage">
@@ -269,6 +269,13 @@
 
               <time title="創建時間：2021-10-17 20:30:11" datetime="2021-10-17T20:30:11+08:00">2021-10-17</time>
             </span>
+              <span class="post-meta-item">
+                <span class="post-meta-item-icon">
+                  <i class="fa fa-calendar-check-o"></i>
+                </span>
+                <span class="post-meta-item-text">更新於</span>
+                <time title="修改時間：2026-12-21 00:00:00" datetime="2026-12-21T00:00:00+08:00">2026-12-21</time>
+              </span>
             <span class="post-meta-item">
               <span class="post-meta-item-icon">
                 <i class="fa fa-folder-o"></i>
@@ -303,14 +310,14 @@
                 <i class="fa fa-file-word-o"></i>
               </span>
                 <span class="post-meta-item-text">文章字數：</span>
-              <span>19k</span>
+              <span>20k</span>
             </span>
             <span class="post-meta-item" title="所需閱讀時間">
               <span class="post-meta-item-icon">
                 <i class="fa fa-clock-o"></i>
               </span>
                 <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
-              <span>17 分鐘</span>
+              <span>18 分鐘</span>
             </span>
             <div class="post-description">深入解析 PostgreSQL 成本因子調教，了解 query optimizer 如何透過 seq_page_cost、random_page_cost 等參數選擇最佳執行計畫，搭配 Linux systemtap 實測分析效能差異</div>
 
@@ -538,6 +545,16 @@
 <blockquote>
 <p>建議如果有能力還是自己 tuning，因為這樣會更準確</p>
 </blockquote>
+<h2 id="實務補充：SSD-NVMe-與-effective-cache-size（2026-12-21）"><a href="#實務補充：SSD-NVMe-與-effective-cache-size（2026-12-21）" class="headerlink" title="實務補充：SSD&#x2F;NVMe 與 effective_cache_size（2026-12-21）"></a>實務補充：SSD&#x2F;NVMe 與 effective_cache_size（2026-12-21）</h2><p>上面用 systemtap 校準出的是「這台機器」的因子；多數人不需要走到那一步，但有兩個參數在 SSD 時代幾乎一定要檢查，否則 planner 會系統性低估 index scan。</p>
+<p>官方預設值（PostgreSQL 文件 Query Planning 一節）：<code>seq_page_cost = 1.0</code> 是整個成本尺度的單位，<code>random_page_cost = 4.0</code>，<code>effective_cache_size = 4GB</code>。<code>random_page_cost</code> 的 4.0 是機械硬碟時代的假設：隨機讀取一頁約等於連續讀四頁。在 SSD&#x2F;NVMe 上 seek 成本幾乎消失，隨機與連續讀取的差距小得多，社群常見的起手值是把 <code>random_page_cost</code> 降到 1.1–1.5（上節小結引用的 1.5 即屬此類），讓 planner 更願意選 index scan。這是經驗起手值、不是官方建議值，套用後要用自己工作負載的 <code>EXPLAIN (ANALYZE, BUFFERS)</code> 驗證計畫是否真的變好，而不是只看 cost 數字變小。</p>
+<p>第二個是 <code>effective_cache_size</code>。它不配置任何記憶體、也不保留 kernel cache，純粹是 planner 的估算假設：「單一查詢大概能用到多大的磁碟快取」。值越大，planner 越相信 index 需要的頁面多半已在快取、越傾向 index scan；預設 4GB 在記憶體幾十 GB 的機器上明顯偏低。常見估法是作業系統可用記憶體扣掉 <code>shared_buffers</code> 與其他程序後，取約一半到四分之三作為起手值，再以實際計畫驗證。</p>
+<p>三個提醒：</p>
+<ul>
+<li>成本因子只有相對比例有意義。只改 <code>random_page_cost</code> 不改其他，是在調整 index scan 相對於 seq scan 的偏好，不是讓查詢本身變快。</li>
+<li>混合儲存（熱資料 NVMe、冷資料 HDD）可用 tablespace 層級覆寫：<code>ALTER TABLESPACE ... SET (random_page_cost = ...)</code>，不必全域用同一個值妥協。</li>
+<li>改完先在 session 層級 <code>SET</code> 驗證代表性查詢，確認計畫與實際時間都改善，再寫進設定檔或 <code>ALTER DATABASE/ROLE</code>，避免一次全域變更影響所有查詢。</li>
+</ul>
+<p>延伸閱讀：成本因子是 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a> 排查流程的一環；I&#x2F;O 本身在新版的變化見 <a href="/postgresql-18-async-io-skip-scan-deep-dive/">PostgreSQL 18 深度解析：非同步 I&#x2F;O（AIO）與 B-tree Skip Scan 如何改變讀取路徑</a>。</p>
 <p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-cost-factor-tuning/">https://isdaniel.github.io/postgresql-cost-factor-tuning/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
 
     </div>
@@ -695,7 +712,7 @@
 
       <!--noindex-->
       <div class="post-toc-wrap sidebar-panel">
-          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80"><span class="nav-number">1.</span> <span class="nav-text">前言</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E9%A0%90%E8%A8%AD%E6%88%90%E6%9C%AC%E5%9B%A0%E5%AD%90%E6%BD%9B%E5%9C%A8%E5%95%8F%E9%A1%8C"><span class="nav-number">2.</span> <span class="nav-text">預設成本因子潛在問題</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E8%AA%BF%E6%95%99%E6%88%90%E6%9C%AC%E5%9B%A0%E5%AD%90%E5%89%8D%E7%BD%AE%E4%BD%9C%E6%A5%AD"><span class="nav-number">3.</span> <span class="nav-text">調教成本因子前置作業</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#%E4%B8%8B%E8%BC%89-systemtap"><span class="nav-number">3.1.</span> <span class="nav-text">下載 systemtap</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E8%AA%BF%E6%95%99%E6%88%90%E6%9C%AC%E5%9B%A0%E5%AD%90"><span class="nav-number">4.</span> <span class="nav-text">調教成本因子</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#%E6%88%90%E6%9C%AC%E5%9B%A0%E5%AD%90%E8%AA%AA%E6%98%8E"><span class="nav-number">4.1.</span> <span class="nav-text">成本因子說明</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#%E4%BD%BF%E7%94%A8-stap-%E7%9B%A3%E8%81%BD-process"><span class="nav-number">4.2.</span> <span class="nav-text">使用 stap 監聽 process</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#%E6%A0%A1%E6%BA%96-seq-page-cost-cpu-tuple-cost"><span class="nav-number">4.3.</span> <span class="nav-text">校準 seq_page_cost &amp;&amp; cpu_tuple_cost</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#%E5%8F%96%E5%BE%97-random-page-cost-%E4%BB%A5%E5%8F%8A-cpu-index-tuple-cost-cpu-operator-cost"><span class="nav-number">4.4.</span> <span class="nav-text">取得 random_page_cost 以及 cpu_index_tuple_cost , cpu_operator_cost</span></a><ol class="nav-child"><li class="nav-item nav-level-4"><a class="nav-link" href="#%E5%8F%96%E5%BE%97-search-index-block"><span class="nav-number">4.4.1.</span> <span class="nav-text">取得 search index block</span></a></li></ol></li><li class="nav-item nav-level-3"><a class="nav-link" href="#%E8%AA%BF%E6%95%99%E6%9C%80%E7%B5%82%E6%95%B8%E5%80%BC"><span class="nav-number">4.5.</span> <span class="nav-text">調教最終數值</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E6%9C%80%E7%B5%82%E8%AA%BF%E6%95%99%E5%9B%A0%E5%AD%90%E7%B5%90%E6%9E%9C"><span class="nav-number">5.</span> <span class="nav-text">最終調教因子結果</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%B0%8F%E7%B5%90"><span class="nav-number">6.</span> <span class="nav-text">小結</span></a></li></ol></div>
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80"><span class="nav-number">1.</span> <span class="nav-text">前言</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E9%A0%90%E8%A8%AD%E6%88%90%E6%9C%AC%E5%9B%A0%E5%AD%90%E6%BD%9B%E5%9C%A8%E5%95%8F%E9%A1%8C"><span class="nav-number">2.</span> <span class="nav-text">預設成本因子潛在問題</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E8%AA%BF%E6%95%99%E6%88%90%E6%9C%AC%E5%9B%A0%E5%AD%90%E5%89%8D%E7%BD%AE%E4%BD%9C%E6%A5%AD"><span class="nav-number">3.</span> <span class="nav-text">調教成本因子前置作業</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#%E4%B8%8B%E8%BC%89-systemtap"><span class="nav-number">3.1.</span> <span class="nav-text">下載 systemtap</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E8%AA%BF%E6%95%99%E6%88%90%E6%9C%AC%E5%9B%A0%E5%AD%90"><span class="nav-number">4.</span> <span class="nav-text">調教成本因子</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#%E6%88%90%E6%9C%AC%E5%9B%A0%E5%AD%90%E8%AA%AA%E6%98%8E"><span class="nav-number">4.1.</span> <span class="nav-text">成本因子說明</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#%E4%BD%BF%E7%94%A8-stap-%E7%9B%A3%E8%81%BD-process"><span class="nav-number">4.2.</span> <span class="nav-text">使用 stap 監聽 process</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#%E6%A0%A1%E6%BA%96-seq-page-cost-cpu-tuple-cost"><span class="nav-number">4.3.</span> <span class="nav-text">校準 seq_page_cost &amp;&amp; cpu_tuple_cost</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#%E5%8F%96%E5%BE%97-random-page-cost-%E4%BB%A5%E5%8F%8A-cpu-index-tuple-cost-cpu-operator-cost"><span class="nav-number">4.4.</span> <span class="nav-text">取得 random_page_cost 以及 cpu_index_tuple_cost , cpu_operator_cost</span></a><ol class="nav-child"><li class="nav-item nav-level-4"><a class="nav-link" href="#%E5%8F%96%E5%BE%97-search-index-block"><span class="nav-number">4.4.1.</span> <span class="nav-text">取得 search index block</span></a></li></ol></li><li class="nav-item nav-level-3"><a class="nav-link" href="#%E8%AA%BF%E6%95%99%E6%9C%80%E7%B5%82%E6%95%B8%E5%80%BC"><span class="nav-number">4.5.</span> <span class="nav-text">調教最終數值</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E6%9C%80%E7%B5%82%E8%AA%BF%E6%95%99%E5%9B%A0%E5%AD%90%E7%B5%90%E6%9E%9C"><span class="nav-number">5.</span> <span class="nav-text">最終調教因子結果</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%B0%8F%E7%B5%90"><span class="nav-number">6.</span> <span class="nav-text">小結</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%AF%A6%E5%8B%99%E8%A3%9C%E5%85%85%EF%BC%9ASSD-NVMe-%E8%88%87-effective-cache-size%EF%BC%882026-12-21%EF%BC%89"><span class="nav-number">7.</span> <span class="nav-text">實務補充：SSD&#x2F;NVMe 與 effective_cache_size（2026-12-21）</span></a></li></ol></div>
       </div>
       <!--/noindex-->
 
@@ -778,12 +795,12 @@ Certifications：
     <span class="post-meta-item-icon">
       <i class="fa fa-area-chart"></i>
     </span>
-    <span title="總字數">765k</span>
+    <span title="總字數">766k</span>
     <span class="post-meta-divider">|</span>
     <span class="post-meta-item-icon">
       <i class="fa fa-coffee"></i>
     </span>
-    <span title="所需總閱讀時間">11:35</span>
+    <span title="所需總閱讀時間">11:36</span>
 </div>
   <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
   </div>
