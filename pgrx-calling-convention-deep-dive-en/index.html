@@ -1,0 +1,928 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="Tracing one #[pg_extern] function down to pgrx&#39;s ABI traits: how Rust types convert to and from PostgreSQL Datums via FromDatum, IntoDatum, ArgAbi, and RetAbi.">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL">
+<meta property="og:url" content="https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="Tracing one #[pg_extern] function down to pgrx&#39;s ABI traits: how Rust types convert to and from PostgreSQL Datums via FromDatum, IntoDatum, ArgAbi, and RetAbi.">
+<meta property="og:locale" content="en_US">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/pgrx-calling-convention-deep-dive-en.png">
+<meta property="article:published_time" content="2026-12-22T09:30:00.000Z">
+<meta property="article:modified_time" content="2026-12-22T09:30:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Datum">
+<meta property="article:tag" content="FFI">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Rust">
+<meta property="article:tag" content="pgrx">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/pgrx-calling-convention-deep-dive-en.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="pgrx,Rust,PostgreSQL,Datum,FromDatum,IntoDatum,ArgAbi,RetAbi,BoxRet,calling-convention,SRF,set-returning-function,varlena,TOAST,palloc,MemoryContext,pg_extern">
+<link rel="alternate" hreflang="zh-TW" href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive/">
+<link rel="alternate" hreflang="en" href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/">
+<link rel="alternate" hreflang="x-default" href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/"},"headline":"Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL","description":"Tracing one #[pg_extern] function down to pgrx's ABI traits: how Rust types convert to and from PostgreSQL Datums via FromDatum, IntoDatum, ArgAbi, and RetAbi.","datePublished":"2026-12-22T09:30:00.000Z","dateModified":"2026-12-22T09:30:00.000Z","wordCount":3026,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/","inLanguage":"en","articleSection":"Rust","keywords":"pgrx,Rust,PostgreSQL,Datum,FromDatum,IntoDatum,ArgAbi,RetAbi,BoxRet,calling-convention,SRF,set-returning-function,varlena,TOAST,palloc,MemoryContext,pg_extern","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/pgrx-calling-convention-deep-dive-en.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"Rust","item":"https://isdaniel.github.io/categories/Rust/"},{"@type":"ListItem","position":3,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/Rust/PostgreSQL/"},{"@type":"ListItem","position":4,"name":"pgrx","item":"https://isdaniel.github.io/categories/Rust/PostgreSQL/pgrx/"},{"@type":"ListItem","position":5,"name":"Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL","item":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">168</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">81</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">143</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="en">
+      <header class="post-header">
+        <h1 class="post-title">
+          Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">Posted on</span>
+
+              <time title="Created: 2026-12-22 17:30:00" datetime="2026-12-22T17:30:00+08:00">2026-12-22</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">In</span>
+                <span>
+                  <a href="/categories/Rust/" rel="index"><span>Rust</span></a>
+                </span>
+                  , 
+                <span>
+                  <a href="/categories/Rust/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  , 
+                <span>
+                  <a href="/categories/Rust/PostgreSQL/pgrx/" rel="index"><span>pgrx</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus: </span>
+    
+    <a title="disqus" href="/pgrx-calling-convention-deep-dive-en/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="pgrx-calling-convention-deep-dive-en/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="Symbols count in article">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">Symbols count in article: </span>
+              <span>18k</span>
+            </span>
+            <span class="post-meta-item" title="Reading time">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">Reading time &asymp;</span>
+              <span>17 mins.</span>
+            </span>
+            <div class="post-description">Tracing one #[pg_extern] function down to pgrx's ABI traits: how Rust types convert to and from PostgreSQL Datums via FromDatum, IntoDatum, ArgAbi, and RetAbi.</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/pgrx-calling-convention-deep-dive-en.png">
+        </div>
+        <h2 id="Introduction"><a href="#Introduction" class="headerlink" title="Introduction"></a>Introduction</h2><p>PostgreSQL is written in C and knows nothing about Rust. Yet <a target="_blank" rel="noopener" href="https://github.com/pgcentralfoundation/pgrx">pgrx</a> lets you write three lines of Rust and get a SQL function with the same standing as a native C extension. What happens in between?</p>
+<p>This post follows one minimal <code>#[pg_extern]</code> function down to pgrx’s lowest ABI traits, and explains the full conversion between Rust types and PostgreSQL Datums. By the end you should understand what each of the four core traits — <code>FromDatum</code>, <code>IntoDatum</code>, <code>ArgAbi</code>, and <code>RetAbi</code> — is responsible for, and how the macro-generated wrapper wires them together.</p>
+<blockquote>
+<p>Source version referenced: <strong>pgrx 0.19.1</strong>. Line numbers may drift between versions; the structure is stable.</p>
+<p>This is a follow-up to my earlier post on how pgrx extensions work under the hood (in Traditional Chinese: <a href="/pgrx-postgresql-extension-mechanism-deep-dive/">深入 pgrx 機制：用 Rust 撰寫 PostgreSQL Extension 的底層原理與實戰</a>). That post covered how Rust talks to C-written PostgreSQL at all — ABI, the magic block, bindgen. This one focuses on how a single value crosses the function boundary.</p>
+</blockquote>
+<hr>
+<h2 id="1-The-Mental-Model-Datum-as-a-Universal-Envelope"><a href="#1-The-Mental-Model-Datum-as-a-Universal-Envelope" class="headerlink" title="1. The Mental Model: Datum as a Universal Envelope"></a>1. The Mental Model: Datum as a Universal Envelope</h2><p>The only currency PostgreSQL passes across the function boundary is the <strong>Datum</strong> — think of it as an 8-byte universal envelope:</p>
+<ul>
+<li>Small types (<code>int4</code>): the value sits directly inside the envelope.</li>
+<li>Large types (<code>text</code>, <code>array</code>, <code>jsonb</code>): the envelope holds a <strong>pointer</strong> to the real data somewhere in memory.</li>
+</ul>
+<p>When PostgreSQL calls your function, it hands you a stack of envelopes (packed inside <code>FunctionCallInfo</code>). When you are done, you put your answer back into an envelope and return it.</p>
+<p><strong>Everything pgrx does</strong> is automating the packing and unpacking in both directions:</p>
+<ol>
+<li><strong>Unpacking</strong>: Datum → a convenient Rust type (<code>&amp;str</code>)</li>
+<li><strong>Packing</strong>: a Rust answer (<code>String</code>) → Datum</li>
+</ol>
+<p>Your business logic sits in the middle, cleanly untouched by envelopes. That is the value of pgrx.</p>
+<hr>
+<h2 id="2-Meet-the-Protagonist"><a href="#2-Meet-the-Protagonist" class="headerlink" title="2. Meet the Protagonist"></a>2. Meet the Protagonist</h2><p>Take the simplest function in <code>pgrx-examples/strings/src/lib.rs</code>:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">#[pg_extern]</span></span><br><span class="line"><span class="keyword">fn</span> <span class="title function_">to_lowercase</span>(input: &amp;<span class="type">str</span>) <span class="punctuation">-&gt;</span> <span class="type">String</span> &#123;</span><br><span class="line">    input.<span class="title function_ invoke__">to_lowercase</span>()</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>On the SQL side:</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> to_lowercase(<span class="string">&#x27;HELLO&#x27;</span>);   <span class="comment">-- =&gt; &#x27;hello&#x27;</span></span><br></pre></td></tr></table></figure>
+
+<p>It exercises both directions — unpacking an argument and packing a return value — which makes it perfect teaching material. The full call chain:</p>
+<figure class="highlight pgsql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br></pre></td><td class="code"><pre><span class="line">psql: <span class="keyword">SELECT</span> to_lowercase(<span class="string">&#x27;HELLO&#x27;</span>);</span><br><span class="line">        │</span><br><span class="line">        ▼</span><br><span class="line">① PostgreSQL executor</span><br><span class="line">   prepares FunctionCallInfo (the stack <span class="keyword">of</span> envelopes),</span><br><span class="line">   calls the C ABI <span class="keyword">function</span> pointer</span><br><span class="line">        │</span><br><span class="line">        ▼</span><br><span class="line">② to_lowercase_wrapper()   ← <span class="keyword">generated</span> <span class="keyword">by</span> the #[pg_extern] macro</span><br><span class="line">   - takes Datum #<span class="number">0</span> <span class="keyword">out</span> <span class="keyword">of</span> fcinfo</span><br><span class="line">   - [unpack] Datum ──► &amp;str</span><br><span class="line">        │</span><br><span class="line">        ▼</span><br><span class="line">③ your hand-written to_lowercase(<span class="keyword">input</span>: &amp;str) -&gt; String</span><br><span class="line">        <span class="keyword">input</span>.to_lowercase()              (pure Rust, <span class="keyword">no</span> PostgreSQL)</span><br><span class="line">        │</span><br><span class="line">        ▼</span><br><span class="line">② back <span class="keyword">in</span> the <span class="keyword">wrapper</span></span><br><span class="line">   - [pack] String ──► Datum</span><br><span class="line">   - <span class="keyword">returns</span> the Datum <span class="keyword">to</span> PostgreSQL</span><br><span class="line">        │</span><br><span class="line">        ▼</span><br><span class="line">① PostgreSQL gets the result → <span class="string">&#x27;hello&#x27;</span></span><br></pre></td></tr></table></figure>
+
+<p>Three actors: <strong>① the PostgreSQL executor</strong> (someone else’s code), <strong>② the wrapper</strong> (macro-generated, invisible but crucial), and <strong>③ your function</strong>. Let’s take them apart one by one.</p>
+<hr>
+<h2 id="3-What-the-pg-extern-Macro-Generates"><a href="#3-What-the-pg-extern-Macro-Generates" class="headerlink" title="3. What the #[pg_extern] Macro Generates"></a>3. What the <code>#[pg_extern]</code> Macro Generates</h2><p>You wrote three lines, but <code>#[pg_extern]</code> (a proc-macro) generates an extra “interpreter” wrapper function at <strong>compile time</strong>. Why? Because PostgreSQL can only call something shaped like a C function that eats <code>fcinfo</code> and returns a <code>Datum</code>. Your <code>fn(&amp;str) -&gt; String</code> signature is not directly callable by PostgreSQL at all.</p>
+<p>The core of the real generated wrapper (<code>pgrx-sql-entity-graph/src/pg_extern/mod.rs</code>, reformatted for readability):</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">fn</span> <span class="title function_">_internal_wrapper</span>&lt;<span class="string">&#x27;fcx&gt;(fcinfo: &amp;mut FcInfo&lt;&#x27;</span>fcx&gt;) <span class="punctuation">-&gt;</span> Datum&lt;<span class="string">&#x27;fcx&gt; &#123;</span></span><br><span class="line"><span class="string">    unsafe &#123;</span></span><br><span class="line"><span class="string">        // Ask the return type: run the function, or resume SRF state?</span></span><br><span class="line"><span class="string">        let call_flow = &lt;RetTy as RetAbi&gt;::check_and_prepare(fcinfo);</span></span><br><span class="line"><span class="string">        let result = match call_flow &#123;</span></span><br><span class="line"><span class="string">            CallCx::WrappedFn(mcx) =&gt; &#123;</span></span><br><span class="line"><span class="string">                let mut mcx = PgMemoryContexts::For(mcx);</span></span><br><span class="line"><span class="string">                let _args = &amp;mut fcinfo.args();</span></span><br><span class="line"><span class="string">                let call_result = mcx.switch_to(|_| &#123;</span></span><br><span class="line"><span class="string">                    // ← unpack each argument (see section 7)</span></span><br><span class="line"><span class="string">                    // ← call your function</span></span><br><span class="line"><span class="string">                &#125;);</span></span><br><span class="line"><span class="string">                RetAbi::to_ret(call_result)</span></span><br><span class="line"><span class="string">            &#125;</span></span><br><span class="line"><span class="string">            CallCx::RestoreCx =&gt; &lt;RetTy as RetAbi&gt;::ret_from_fcx(fcinfo),</span></span><br><span class="line"><span class="string">        &#125;;</span></span><br><span class="line"><span class="string">        &lt;RetTy as RetAbi&gt;::box_ret_in(fcinfo, result) // ← pack (see section 5)</span></span><br><span class="line"><span class="string">    &#125;</span></span><br><span class="line"><span class="string">&#125;</span></span><br></pre></td></tr></table></figure>
+
+<blockquote>
+<p><strong>Try it yourself</strong>: <code>cargo install cargo-expand</code>, then run <code>cargo expand</code> inside <code>pgrx-examples/strings/</code> and watch this wrapper being generated. It is the single most valuable step in understanding pgrx.</p>
+</blockquote>
+<p>Besides generating the wrapper, <code>#[pg_extern]</code> also records the SQL shape of the function, which <code>cargo pgrx schema</code> later turns into <code>CREATE FUNCTION to_lowercase(text) RETURNS text ...</code>. That part belongs to <code>pgrx-sql-entity-graph</code> and is out of scope here.</p>
+<hr>
+<h2 id="4-Opening-the-Envelope-FromDatum"><a href="#4-Opening-the-Envelope-FromDatum" class="headerlink" title="4. Opening the Envelope: FromDatum"></a>4. Opening the Envelope: <code>FromDatum</code></h2><p><code>FromDatum</code> (<code>pgrx/src/datum/from.rs</code>) is the value-conversion layer, built around one method:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">pub</span> <span class="keyword">trait</span> <span class="title class_">FromDatum</span>: <span class="built_in">Sized</span> &#123;</span><br><span class="line">    <span class="keyword">unsafe</span> <span class="keyword">fn</span> <span class="title function_">from_polymorphic_datum</span>(</span><br><span class="line">        datum: pg_sys::Datum,   <span class="comment">// the envelope</span></span><br><span class="line">        is_null: <span class="type">bool</span>,          <span class="comment">// is it SQL NULL?</span></span><br><span class="line">        typoid: pg_sys::Oid,    <span class="comment">// type OID (only needed for polymorphic types)</span></span><br><span class="line">    ) <span class="punctuation">-&gt;</span> <span class="type">Option</span>&lt;<span class="keyword">Self</span>&gt;;          <span class="comment">// the unpacked Rust value; NULL → None</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>“Give me an envelope plus whether it is NULL, and I return <code>Option&lt;your type&gt;</code>.” <code>None</code> means SQL <code>NULL</code> — that is pgrx’s uniform way of handling NULLs.</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">impl</span>&lt;<span class="string">&#x27;a&gt; FromDatum for &amp;&#x27;</span>a <span class="type">str</span> &#123;</span><br><span class="line">    <span class="keyword">unsafe</span> <span class="keyword">fn</span> <span class="title function_">from_polymorphic_datum</span>(datum, is_null, _) <span class="punctuation">-&gt;</span> <span class="type">Option</span>&lt;&amp;<span class="string">&#x27;a str&gt; &#123;</span></span><br><span class="line"><span class="string">        if is_null || datum.is_null() &#123;</span></span><br><span class="line"><span class="string">            None                              // NULL → None</span></span><br><span class="line"><span class="string">        &#125; else &#123;</span></span><br><span class="line"><span class="string">            // text is a variable-length type (varlena); it may be compressed</span></span><br><span class="line"><span class="string">            // or moved to a TOAST table, so detoast it first</span></span><br><span class="line"><span class="string">            let varlena = pg_sys::pg_detoast_datum_packed(datum.cast_mut_ptr());</span></span><br><span class="line"><span class="string">            // view the varlena payload as UTF-8 &amp;str</span></span><br><span class="line"><span class="string">            // (no copy — borrows PostgreSQL&#x27;</span>s memory directly)</span><br><span class="line">            <span class="title function_ invoke__">Some</span>(<span class="title function_ invoke__">convert_varlena_to_str_memoized</span>(varlena))</span><br><span class="line">        &#125;</span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>Three PostgreSQL mechanisms are hiding in here:</p>
+<ol>
+<li><strong>varlena</strong>: variable-length types like <code>text</code> &#x2F; <code>bytea</code> &#x2F; <code>array</code> are laid out as “4-byte length header + data”. The pointer inside the envelope points at exactly that structure.</li>
+<li><strong>TOAST &#x2F; detoast</strong>: when a string gets large, PostgreSQL compresses it or even stores it in a separate table. So you cannot just read through the pointer in the envelope; you must detoast first. That is why <code>int4</code>‘s <code>FromDatum</code> is one line while <code>&amp;str</code> needs this extra step. (For the varlena &#x2F; TOAST memory layout in depth, see my <a href="/postgresql-varlena-toast-deep-dive/">PostgreSQL Varlena and TOAST deep dive</a> — in Traditional Chinese.)</li>
+<li><strong>Zero-copy borrowing</strong>: the returned <code>&amp;&#39;a str</code> points straight into PostgreSQL memory, with no copy, hence the lifetime <code>&#39;a</code>. Fast, but it must not outlive that memory — which is why lifetimes show up all over pgrx types.</li>
+</ol>
+<blockquote>
+<p><strong>Borrow vs. copy</strong>: <code>impl FromDatum for String</code>, further down the same file, <strong>copies</strong> the data into Rust-managed memory. <code>&amp;str</code> &#x3D; borrow PostgreSQL memory, fast but short-lived; <code>String</code> &#x3D; copy it, slower but owned by you. This trade-off runs through all of pgrx.</p>
+</blockquote>
+<hr>
+<h2 id="5-Sealing-the-Envelope-IntoDatum-→-BoxRet-→-RetAbi"><a href="#5-Sealing-the-Envelope-IntoDatum-→-BoxRet-→-RetAbi" class="headerlink" title="5. Sealing the Envelope: IntoDatum → BoxRet → RetAbi"></a>5. Sealing the Envelope: <code>IntoDatum</code> → <code>BoxRet</code> → <code>RetAbi</code></h2><p>The return direction has one more layer than you might expect. <strong>The wrapper does not call your <code>IntoDatum</code> directly</strong> — <code>BoxRet</code> &#x2F; <code>RetAbi</code> sit in between.</p>
+<figure class="highlight vbnet"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br></pre></td><td class="code"><pre><span class="line">your <span class="keyword">function</span> returns <span class="type">String</span></span><br><span class="line">      │</span><br><span class="line">      ▼</span><br><span class="line">① RetAbi      ← the overall ABI protocol <span class="keyword">for</span> the <span class="keyword">return</span> position</span><br><span class="line">      │         (<span class="type">single</span> values <span class="built_in">and</span> multi-row SRFs alike)</span><br><span class="line">      │  <span class="type">String</span> takes the simplest path, via a blanket impl</span><br><span class="line">      ▼</span><br><span class="line">② BoxRet      ← the simplified protocol: <span class="string">&quot;pack one Rust value into a Datum&quot;</span></span><br><span class="line">      │  <span class="type">String</span><span class="comment">&#x27;s BoxRet impl = call your into_datum()</span></span><br><span class="line">      ▼</span><br><span class="line">③ IntoDatum   ← the trait you implement: pure <span class="string">&quot;value → Datum&quot;</span> conversion</span><br><span class="line">      │</span><br><span class="line">      ▼</span><br><span class="line">   <span class="keyword">Option</span>&lt;Datum&gt;   (Some = a value, None = SQL NULL)</span><br><span class="line">      │</span><br><span class="line">      ▼</span><br><span class="line">④ return_raw_datum / return_null</span><br><span class="line">      │  writes the result + null flag back <span class="keyword">into</span> fcinfo</span><br><span class="line">      ▼</span><br><span class="line">   hands pg_sys::Datum back <span class="keyword">to</span> PostgreSQL</span><br></pre></td></tr></table></figure>
+
+<h3 id="5-1-IntoDatum-pure-value-conversion"><a href="#5-1-IntoDatum-pure-value-conversion" class="headerlink" title="5.1 IntoDatum: pure value conversion"></a>5.1 <code>IntoDatum</code>: pure value conversion</h3><p>The <code>String</code> implementation (a macro at <code>datum/into.rs:262</code>):</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">impl</span> <span class="title class_">IntoDatum</span> <span class="keyword">for</span> <span class="title class_">String</span> &#123;</span><br><span class="line">    <span class="keyword">fn</span> <span class="title function_">into_datum</span>(<span class="keyword">self</span>) <span class="punctuation">-&gt;</span> <span class="type">Option</span>&lt;pg_sys::Datum&gt; &#123;</span><br><span class="line">        <span class="keyword">self</span>.<span class="title function_ invoke__">as_bytes</span>().<span class="title function_ invoke__">into_datum</span>()          <span class="comment">// delegates to the &amp;[u8] impl</span></span><br><span class="line">    &#125;</span><br><span class="line">    <span class="keyword">fn</span> <span class="title function_">type_oid</span>() <span class="punctuation">-&gt;</span> pg_sys::Oid &#123; pg_sys::TEXTOID &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p>The <code>&amp;[u8]::into_datum</code> that does the real work:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">fn</span> <span class="title function_">into_datum</span>(<span class="keyword">self</span>) <span class="punctuation">-&gt;</span> <span class="type">Option</span>&lt;pg_sys::Datum&gt; &#123;</span><br><span class="line">    <span class="keyword">let</span> <span class="variable">len</span> = <span class="keyword">self</span>.<span class="title function_ invoke__">len</span>() + VARHDRSZ;          <span class="comment">// payload length + 4-byte header</span></span><br><span class="line">    <span class="comment">// ★ palloc, not Rust&#x27;s malloc!</span></span><br><span class="line">    <span class="keyword">let</span> <span class="variable">varlena</span> = pg_sys::<span class="title function_ invoke__">palloc</span>(len) <span class="keyword">as</span> *<span class="keyword">mut</span> pg_sys::varlena;</span><br><span class="line">    <span class="title function_ invoke__">set_varsize_4b</span>(varlena, len);             <span class="comment">// write the length into the varlena header</span></span><br><span class="line">    std::ptr::<span class="title function_ invoke__">copy_nonoverlapping</span>(<span class="keyword">self</span>.<span class="title function_ invoke__">as_ptr</span>(), payload_ptr, <span class="keyword">self</span>.<span class="title function_ invoke__">len</span>());</span><br><span class="line">    <span class="title function_ invoke__">Some</span>(pg_sys::Datum::<span class="title function_ invoke__">from</span>(varlena))</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p><strong>The most critical PostgreSQL mechanism here: <code>palloc</code> &#x2F; MemoryContext.</strong></p>
+<blockquote>
+<p>Anything you return to PostgreSQL <strong>must be allocated with <code>palloc</code></strong>, not Rust’s <code>Box</code> &#x2F; <code>malloc</code>. PostgreSQL manages lifetimes with its own memory contexts and frees them wholesale when the query ends. Hand it Rust heap memory and PostgreSQL has no idea how to reclaim it — you get leaks or crashes.</p>
+<p><strong>Data going into PostgreSQL goes through palloc; pure Rust-internal computation stays on the Rust heap.</strong> That is the second trade-off running through all of pgrx.</p>
+</blockquote>
+<h3 id="5-2-BoxRet-wiring-IntoDatum-up-to-the-function-boundary"><a href="#5-2-BoxRet-wiring-IntoDatum-up-to-the-function-boundary" class="headerlink" title="5.2 BoxRet: wiring IntoDatum up to the function boundary"></a>5.2 <code>BoxRet</code>: wiring <code>IntoDatum</code> up to the function boundary</h3><p><code>IntoDatum</code> is a generic conversion; it does not know <code>fcinfo</code> exists. But returning from a PostgreSQL function also means handling the NULL flag. pgrx uses a macro to auto-generate <code>BoxRet</code> for a whole list of types that have <code>IntoDatum</code>:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">macro_rules!</span> impl_repackage_into_datum &#123;</span><br><span class="line">    ($($boxable:ty),*) =&gt; &#123;</span><br><span class="line">        $(  <span class="keyword">unsafe</span> <span class="keyword">impl</span> <span class="title class_">BoxRet</span> <span class="keyword">for</span> $boxable &#123;</span><br><span class="line">                <span class="keyword">unsafe</span> <span class="keyword">fn</span> <span class="title function_">box_into</span>&lt;<span class="string">&#x27;fcx&gt;(self, fcinfo: &amp;mut FcInfo&lt;&#x27;</span>fcx&gt;) <span class="punctuation">-&gt;</span> Datum&lt;<span class="string">&#x27;fcx&gt; &#123;</span></span><br><span class="line"><span class="string">                    match self.into_datum() &#123;          // ★★ calls your IntoDatum ★★</span></span><br><span class="line"><span class="string">                        Some(datum) =&gt; unsafe &#123; fcinfo.return_raw_datum(datum) &#125;,</span></span><br><span class="line"><span class="string">                        None        =&gt; fcinfo.return_null(),</span></span><br><span class="line"><span class="string">                    &#125;</span></span><br><span class="line"><span class="string">                &#125;</span></span><br><span class="line"><span class="string">          &#125;)*</span></span><br><span class="line"><span class="string">    &#125;;</span></span><br><span class="line"><span class="string">&#125;</span></span><br><span class="line"><span class="string">impl_repackage_into_datum! &#123; String, CString, Vec&lt;u8&gt;, char, Json, JsonB, Uuid, ... &#125;</span></span><br></pre></td></tr></table></figure>
+
+<p><strong>That <code>match self.into_datum()</code> line is where the coordination happens.</strong></p>
+<blockquote>
+<p>Practical consequence: implementing <code>IntoDatum</code> for a new type does <strong>not</strong> yet make it usable as a return value, because it still lacks <code>BoxRet</code>. The easiest fix is to add your type to this <code>impl_repackage_into_datum!</code> list.</p>
+</blockquote>
+<h3 id="5-3-NULL-is-a-flag-not-a-value"><a href="#5-3-NULL-is-a-flag-not-a-value" class="headerlink" title="5.3 NULL is a flag, not a value"></a>5.3 NULL is a flag, not a value</h3><p><code>box_into</code> translates <code>Option&lt;Datum&gt;</code> into the PostgreSQL mechanism:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// Some path (callconv.rs:743)</span></span><br><span class="line"><span class="keyword">pub</span> <span class="keyword">unsafe</span> <span class="keyword">fn</span> <span class="title function_">return_raw_datum</span>(&amp;<span class="keyword">mut</span> <span class="keyword">self</span>, datum) <span class="punctuation">-&gt;</span> Datum&lt;<span class="string">&#x27;fcx&gt; &#123;</span></span><br><span class="line"><span class="string">    *self.set_return_is_null() = false;   // tell PostgreSQL: not NULL</span></span><br><span class="line"><span class="string">    mem::transmute(datum)</span></span><br><span class="line"><span class="string">&#125;</span></span><br><span class="line"><span class="string">// None path (callconv.rs:723)</span></span><br><span class="line"><span class="string">pub fn return_null(&amp;mut self) -&gt; Datum&lt;&#x27;</span>fcx&gt; &#123;</span><br><span class="line">    <span class="keyword">unsafe</span> &#123; *<span class="keyword">self</span>.<span class="title function_ invoke__">set_return_is_null</span>() = <span class="literal">true</span> &#125;;   <span class="comment">// tell PostgreSQL: NULL</span></span><br><span class="line">    Datum::<span class="title function_ invoke__">null</span>()</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<blockquote>
+<p>PostgreSQL decides whether a return value is NULL by looking at the separate boolean field <code>fcinfo-&gt;isnull</code>, <strong>not at the Datum’s contents</strong>. So “returning NULL” means setting <code>isnull = true</code>; the Datum itself can be anything. That is why <code>into_datum</code> cannot talk to PostgreSQL directly — you need the <code>box_into</code> coordinator in the middle, managing the Datum and the <code>isnull</code> flag together.</p>
+</blockquote>
+<hr>
+<h2 id="6-The-Dirty-Work-RetAbi-Absorbs-SRFs"><a href="#6-The-Dirty-Work-RetAbi-Absorbs-SRFs" class="headerlink" title="6. The Dirty Work RetAbi Absorbs: SRFs"></a>6. The Dirty Work <code>RetAbi</code> Absorbs: SRFs</h2><p><code>RetAbi</code> is far more complex than <code>BoxRet</code>, and <strong>90% of that complexity comes from SRFs (set-returning functions)</strong>:</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> split_table(<span class="string">&#x27;a,b,c&#x27;</span>, <span class="string">&#x27;,&#x27;</span>);   <span class="comment">-- returns 3 rows</span></span><br></pre></td></tr></table></figure>
+
+<p>The Rust side: <code>fn split_table(...) -&gt; TableIterator&lt;...&gt;</code>.</p>
+<h3 id="6-1-PostgreSQL’s-SRF-protocol-value-per-call"><a href="#6-1-PostgreSQL’s-SRF-protocol-value-per-call" class="headerlink" title="6.1 PostgreSQL’s SRF protocol: value-per-call"></a>6.1 PostgreSQL’s SRF protocol: value-per-call</h3><p>PostgreSQL does <strong>not</strong> support “return one Vec and I’ll take it from there”. It uses a <strong>one-call-per-row</strong> protocol:</p>
+<blockquote>
+<p>PostgreSQL: “Give me the first row.” → your function is called, returns row 1, then <strong>the whole function exits and the stack is wiped</strong>.<br>PostgreSQL: “Give me the next row.” → <strong>the same function is called again from the top</strong>, returns row 2.<br>…repeat N times…<br>You: “That’s all.” → return the done signal, and PostgreSQL stops calling.</p>
+</blockquote>
+<p>The problem: the function restarts from scratch every time, so local variables are gone. Where does “which row did I get to” live?</p>
+<p>PostgreSQL’s answer: it gives you a chunk of <strong>memory that survives across calls</strong> (<code>FuncCallContext</code> + <code>multi_call_memory_ctx</code>) and tells you to stash your iterator there, then fish it back out on the next call and resume. <strong>Managing that lifecycle is all of <code>RetAbi</code>‘s dirty work.</strong></p>
+<h3 id="6-2-What-each-RetAbi-method-absorbs"><a href="#6-2-What-each-RetAbi-method-absorbs" class="headerlink" title="6.2 What each RetAbi method absorbs"></a>6.2 What each <code>RetAbi</code> method absorbs</h3><p>Using the <code>TableIterator</code> implementation as the reference:</p>
+<table>
+<thead>
+<tr>
+<th>Method</th>
+<th>Dirty work</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>check_fcinfo_and_prepare</code></td>
+<td>Asks PostgreSQL “which call is this?” First call → opens the cross-call memory, returns <code>WrappedFn</code>; subsequent calls → returns <code>RestoreCx</code></td>
+</tr>
+<tr>
+<td><code>to_ret</code></td>
+<td>Converts the user’s iterator into the internal <code>Step</code> state machine, and calls <code>next()</code> once up front to check whether it is empty</td>
+</tr>
+<tr>
+<td><code>move_into_fcinfo_fcx</code></td>
+<td><strong>Stores the iterator in cross-call memory</strong> (<code>leak_and_drop_on_delete</code>: moves it into PostgreSQL memory and registers “drop this Rust object when this memory is deleted”)</td>
+</tr>
+<tr>
+<td><code>ret_from_fcinfo_fcx</code></td>
+<td><strong>Retrieves the iterator on subsequent calls</strong> and pulls the next row with <code>next()</code></td>
+</tr>
+<tr>
+<td><code>box_ret_in_fcinfo</code></td>
+<td>Packs this row into a Datum and flips the “more rows coming” flag via <code>srf_return_next</code></td>
+</tr>
+<tr>
+<td><code>finish_call_fcinfo</code></td>
+<td>Flips the “done” flag via <code>srf_return_done</code>; only then does PostgreSQL stop calling and free the memory (triggering the Rust drop)</td>
+</tr>
+</tbody></table>
+<p>The <code>CallCx</code> enum is the steering wheel handed to the wrapper:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">pub</span> <span class="keyword">enum</span> <span class="title class_">CallCx</span> &#123;</span><br><span class="line">    RestoreCx,                        <span class="comment">// subsequent call: skip the user function, restore state</span></span><br><span class="line">    <span class="title function_ invoke__">WrappedFn</span>(pg_sys::MemoryContext), <span class="comment">// first call: switch to this memory, run the user function</span></span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<h3 id="6-3-The-two-lifecycles-side-by-side"><a href="#6-3-The-two-lifecycles-side-by-side" class="headerlink" title="6.3 The two lifecycles side by side"></a>6.3 The two lifecycles side by side</h3><table>
+<thead>
+<tr>
+<th>Stage</th>
+<th><code>String</code> (single value, via <code>BoxRet</code>)</th>
+<th><code>TableIterator</code> (SRF, full <code>RetAbi</code>)</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>PostgreSQL calls</td>
+<td><strong>1</strong></td>
+<td><strong>N+1</strong> (N rows + 1 finishing call)</td>
+</tr>
+<tr>
+<td>User function runs</td>
+<td>every time</td>
+<td><strong>only on the first call</strong></td>
+</tr>
+<tr>
+<td>State saved</td>
+<td>not needed</td>
+<td>iterator stored by <code>move_into_fcinfo_fcx</code></td>
+</tr>
+<tr>
+<td>State restored</td>
+<td>not needed</td>
+<td>iterator retrieved by <code>ret_from_fcinfo_fcx</code></td>
+</tr>
+<tr>
+<td>Each return</td>
+<td><code>box_into</code> → one Datum</td>
+<td><code>box_ret_in_fcinfo</code> → one row + <code>srf_return_next</code></td>
+</tr>
+<tr>
+<td>Finishing</td>
+<td>none</td>
+<td><code>finish_call_fcinfo</code> → <code>srf_return_done</code></td>
+</tr>
+</tbody></table>
+<p>That is why <code>String</code> only needs the simplified <code>BoxRet</code> while <code>TableIterator</code> needs the full <code>RetAbi</code>. <code>BoxRet</code> is essentially the blanket impl that gives <code>RetAbi</code> empty implementations for everything except <code>box_into</code>.</p>
+<blockquote>
+<p><strong>The hardest dirty work</strong> is “a Rust object surviving across C function calls, then being dropped correctly”. <code>leak_and_drop_on_delete</code> moves the iterator into PostgreSQL memory and attaches a destructor — exactly the spot where hand-written C extensions most often leak or crash, and <code>RetAbi</code> handles all of it.</p>
+</blockquote>
+<h3 id="6-4-Aside-returning-Result"><a href="#6-4-Aside-returning-Result" class="headerlink" title="6.4 Aside: returning Result&lt;T, E&gt;"></a>6.4 Aside: returning <code>Result&lt;T, E&gt;</code></h3><p>pgrx lets you write <code>-&gt; Result&lt;String, MyError&gt;</code>. Its <code>to_ret</code> calls <code>unwrap_or_report</code>: an <code>Err</code> becomes a PostgreSQL <code>ereport</code> error (the SQL side sees an error and the transaction aborts), while an <code>Ok</code> value is unwrapped and continues down the normal return path. <strong>So an <code>Err</code> from a pgrx function is an ERROR on the PostgreSQL side.</strong></p>
+<hr>
+<h2 id="7-The-Argument-Direction-ArgAbi-Symmetric-to-Returns"><a href="#7-The-Argument-Direction-ArgAbi-Symmetric-to-Returns" class="headerlink" title="7. The Argument Direction: ArgAbi, Symmetric to Returns"></a>7. The Argument Direction: <code>ArgAbi</code>, Symmetric to Returns</h2><p>Back to the argument unpacking in the section 3 wrapper. The argument direction has an ABI trait fully symmetric to the return side: <code>ArgAbi</code>.</p>
+<h3 id="7-1-How-the-macro-generates-the-unpacking-statements"><a href="#7-1-How-the-macro-generates-the-unpacking-statements" class="headerlink" title="7.1 How the macro generates the unpacking statements"></a>7.1 How the macro generates the unpacking statements</h3><p>The wrapper generation logic:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">// ① binding name per argument: input → input_ (underscore avoids name clashes; a workaround)</span></span><br><span class="line"><span class="keyword">let</span> <span class="variable">arg_pats</span> = args.<span class="title function_ invoke__">iter</span>().<span class="title function_ invoke__">map</span>(|v| format_ident!(<span class="string">&quot;&#123;&#125;_&quot;</span>, &amp;v.pat)).<span class="title function_ invoke__">collect</span>();</span><br><span class="line"><span class="comment">// ② the argument iterator variable: _args</span></span><br><span class="line"><span class="keyword">let</span> <span class="variable">args_ident</span> = Ident::<span class="title function_ invoke__">new</span>(<span class="string">&quot;_args&quot;</span>, ...);</span><br><span class="line"><span class="comment">// ③ one statement per argument: &quot;take the next one, unbox it, panic on failure&quot;</span></span><br><span class="line"><span class="keyword">let</span> <span class="variable">arg_fetches</span> = arg_pats.<span class="title function_ invoke__">iter</span>().<span class="title function_ invoke__">map</span>(|pat| quote!&#123;</span><br><span class="line">    <span class="keyword">let</span> #pat = #args_ident.<span class="title function_ invoke__">next_arg_unchecked</span>()</span><br><span class="line">        .<span class="title function_ invoke__">unwrap_or_else</span>(|| <span class="built_in">panic!</span>(<span class="string">&quot;unboxing &#123;&#125; argument failed&quot;</span>, <span class="built_in">stringify!</span>(#pat)));</span><br><span class="line">&#125;);</span><br></pre></td></tr></table></figure>
+
+<p>The <code>quote!</code> repetition syntax has just one rule:</p>
+<figure class="highlight leaf"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="punctuation">#</span><span class="params">(#<span class="variable">var</span>)</span>*      → expand per element, no separator</span><br><span class="line"><span class="punctuation">#</span><span class="params">(#<span class="variable">var</span>)</span>,*     → expand per element, comma-separated</span><br></pre></td></tr></table></figure>
+
+<p>For <code>substring(input: &amp;str, start: i32, end: i32)</code>, the per-argument unpacking expands into three <code>let</code> statements, and the call into <code>substring(input_, start_, end_)</code>:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">let</span> <span class="variable">input_</span> = _args.<span class="title function_ invoke__">next_arg_unchecked</span>().<span class="title function_ invoke__">unwrap_or_else</span>(|| <span class="built_in">panic!</span>(...));</span><br><span class="line"><span class="keyword">let</span> <span class="variable">start_</span> = _args.<span class="title function_ invoke__">next_arg_unchecked</span>().<span class="title function_ invoke__">unwrap_or_else</span>(|| <span class="built_in">panic!</span>(...));</span><br><span class="line"><span class="keyword">let</span> <span class="variable">end_</span>   = _args.<span class="title function_ invoke__">next_arg_unchecked</span>().<span class="title function_ invoke__">unwrap_or_else</span>(|| <span class="built_in">panic!</span>(...));</span><br><span class="line"><span class="title function_ invoke__">substring</span>(input_, start_, end_)</span><br></pre></td></tr></table></figure>
+
+<blockquote>
+<p><strong>Why is this unpacking step needed at all?</strong> The wrapper receives <code>fcinfo</code> from PostgreSQL — a pile of raw envelopes — not typed Rust values. Your function wants <code>&amp;str</code>, not <code>Datum</code>. The unpacking step generates one <code>let</code> per argument, pulling out the i-th raw Datum and unboxing it into a correctly typed binding.</p>
+<p><strong>A beautiful detail</strong>: <code>next_arg_unchecked()</code> has no <code>::&lt;&amp;str&gt;</code> turbofish. The type is <strong>inferred backwards</strong> by Rust from the later <code>to_lowercase(input_)</code> signature — the macro never needs to know the argument types; it leaves that to the compiler. That is what makes this one statement work for every type.</p>
+</blockquote>
+<h3 id="7-2-The-ArgAbi-→-FromDatum-wiring"><a href="#7-2-The-ArgAbi-→-FromDatum-wiring" class="headerlink" title="7.2 The ArgAbi → FromDatum wiring"></a>7.2 The <code>ArgAbi</code> → <code>FromDatum</code> wiring</h3><figure class="highlight python"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br></pre></td><td class="code"><pre><span class="line">_args.next_arg_unchecked::&lt;&amp;<span class="built_in">str</span>&gt;()</span><br><span class="line">        │  callconv.rs:<span class="number">940</span></span><br><span class="line">        ▼</span><br><span class="line">Args::<span class="built_in">next</span>() → takes the i-th Arg(fcinfo, i, &amp;NullableDatum)  // &#123;value: Datum, isnull&#125;</span><br><span class="line">        │</span><br><span class="line">        ▼</span><br><span class="line">&lt;&amp;<span class="built_in">str</span> <span class="keyword">as</span> ArgAbi&gt;::unbox_arg_unchecked(arg)   // ArgAbi = ABI protocol <span class="keyword">for</span> the argument position</span><br><span class="line">        │  (&amp;st<span class="string">r&#x27;s impl is generated by the argue_from_datum! macro, callconv.rs:253)</span></span><br><span class="line"><span class="string">        ▼</span></span><br><span class="line"><span class="string">arg.unbox_arg_using_from_datum::&lt;&amp;str&gt;()      // callconv.rs:887</span></span><br><span class="line"><span class="string">        │</span></span><br><span class="line"><span class="string">        ▼</span></span><br><span class="line"><span class="string">&lt;&amp;str as FromDatum&gt;::from_datum(datum, isnull)  // section 4&#x27;</span>s detoast + borrow</span><br><span class="line">        │</span><br><span class="line">        ▼</span><br><span class="line">      &amp;<span class="built_in">str</span> (borrowing PostgreSQL memory)</span><br></pre></td></tr></table></figure>
+
+<p>The bridge point, <code>unbox_arg_using_from_datum</code>:</p>
+<figure class="highlight rust"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">pub</span> <span class="keyword">unsafe</span> <span class="keyword">fn</span> <span class="title function_">unbox_arg_using_from_datum</span>&lt;T: FromDatum&gt;(<span class="keyword">self</span>) <span class="punctuation">-&gt;</span> <span class="type">Option</span>&lt;T&gt; &#123;</span><br><span class="line">    <span class="keyword">if</span> T::GET_TYPOID &#123;</span><br><span class="line">        T::<span class="title function_ invoke__">from_polymorphic_datum</span>(<span class="keyword">self</span>.<span class="number">2</span>.value, <span class="keyword">self</span>.<span class="title function_ invoke__">is_null</span>(), <span class="keyword">self</span>.<span class="title function_ invoke__">raw_oid</span>())  <span class="comment">// polymorphic</span></span><br><span class="line">    &#125; <span class="keyword">else</span> &#123;</span><br><span class="line">        T::<span class="title function_ invoke__">from_datum</span>(<span class="keyword">self</span>.<span class="number">2</span>.value, <span class="keyword">self</span>.<span class="title function_ invoke__">is_null</span>())     <span class="comment">// normal: detoast + borrow</span></span><br><span class="line">    &#125;</span><br><span class="line">&#125;</span><br></pre></td></tr></table></figure>
+
+<p><code>Args</code> is simply “PostgreSQL’s stack of envelopes, as a Rust iterator”: each <code>next_arg_unchecked</code> call yields one <code>Arg</code>, which <code>ArgAbi</code> unboxes.</p>
+<hr>
+<h2 id="8-Putting-It-Together-The-Four-Trait-Map"><a href="#8-Putting-It-Together-The-Four-Trait-Map" class="headerlink" title="8. Putting It Together: The Four-Trait Map"></a>8. Putting It Together: The Four-Trait Map</h2><p>This is the final map for understanding pgrx — worth memorizing:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Value-conversion layer (generic, used everywhere)</th>
+<th>ABI layer (function boundary only, owns fcinfo)</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>Arguments (in)</strong></td>
+<td><code>FromDatum::from_datum</code> unpacks the envelope</td>
+<td><code>ArgAbi::unbox_arg_unchecked</code></td>
+</tr>
+<tr>
+<td><strong>Returns (out)</strong></td>
+<td><code>IntoDatum::into_datum</code> packs the envelope</td>
+<td><code>BoxRet::box_into</code> &#x2F; <code>RetAbi</code> (including SRFs)</td>
+</tr>
+</tbody></table>
+<p>Two key insights:</p>
+<ol>
+<li><p><strong>The inner ring (<code>FromDatum</code> &#x2F; <code>IntoDatum</code>) is pure data conversion</strong>, with no knowledge of fcinfo — which is why SPI parameter passing, array construction, and composite types all use them too. They are generic. <strong>The outer ring (<code>ArgAbi</code> &#x2F; <code>BoxRet</code>) is function-boundary-specific ABI</strong>: it handles the fcinfo dirty work (null flags, argument iteration, pass-by-ref&#x2F;value, multi-row SRFs, lifetimes) and delegates the actual value conversion to the inner ring.</p>
+</li>
+<li><p><strong>The one asymmetry is <code>RetAbi</code></strong>: because PostgreSQL returning many rows is far more complex than receiving many arguments — arguments always arrive all at once, while returns may be spread over N calls. So the inbound direction has a single trait, <code>ArgAbi</code>, while the outbound direction has two, <code>BoxRet</code> + <code>RetAbi</code>.</p>
+</li>
+</ol>
+<hr>
+<h2 id="9-A-Practical-Checklist-for-Would-Be-pgrx-Contributors"><a href="#9-A-Practical-Checklist-for-Would-Be-pgrx-Contributors" class="headerlink" title="9. A Practical Checklist for Would-Be pgrx Contributors"></a>9. A Practical Checklist for Would-Be pgrx Contributors</h2><ul>
+<li>To make a new type usable as an <strong>argument</strong>: implement <code>FromDatum</code>, and make sure a matching <code>ArgAbi</code> exists (most go through the <code>argue_from_datum!</code> macro or a borrow-based blanket impl).</li>
+<li>To make a new type usable as a <strong>return value</strong>: implement <code>IntoDatum</code> and wire it up to <code>BoxRet</code> (easiest: add it to the <code>impl_repackage_into_datum!</code> list). <code>IntoDatum</code> alone is not enough.</li>
+<li>To return many rows: implement <code>Iterator</code> and wrap it in <code>SetOfIterator</code> &#x2F; <code>TableIterator</code>; they already handle the <code>RetAbi</code> SRF lifecycle for you.</li>
+<li>Tests must use <code>#[pg_test]</code> (running inside a real PostgreSQL); plain <code>#[test]</code> cannot reach PostgreSQL internals.</li>
+<li>Before touching unsafe code, read <code>SAFETY.md</code> at the repo root — that is where PR review will focus.</li>
+</ul>
+<hr>
+<h2 id="Conclusion"><a href="#Conclusion" class="headerlink" title="Conclusion"></a>Conclusion</h2><p>pgrx looks like magic, but taken apart it is just four traits dividing the work: <strong>the inner ring, <code>FromDatum</code> &#x2F; <code>IntoDatum</code>, handles pure value conversion; the outer ring, <code>ArgAbi</code> &#x2F; <code>RetAbi</code>, handles the function-boundary ABI dirty work</strong>; and the wrapper generated by the <code>#[pg_extern]</code> macro wires them together.</p>
+<p>Once you understand this “how a value enters and leaves PostgreSQL” chain, you can read the code pgrx generates, extend argument and return support to your own types — and even see why hand-written C extensions so easily crash on memory management.</p>
+<p>If you want to see the same boundary from the application side, my <a href="/rust-pgrx-extension-fdw/">guide to building a PostgreSQL FDW in Rust with pgrx</a> puts these Datum conversions to work in a foreign data wrapper, and the <a href="/topics/rust-pgrx-extensions/">rust-pgrx-extensions topic hub</a> collects the related posts.</p>
+<hr>
+<h2 id="References"><a href="#References" class="headerlink" title="References"></a>References</h2><ul>
+<li><a href="/pgrx-postgresql-extension-mechanism-deep-dive/">深入 pgrx 機制：用 Rust 撰寫 PostgreSQL Extension 的底層原理與實戰</a> (in Traditional Chinese)</li>
+<li><a href="/postgresql-varlena-toast-deep-dive/">PostgreSQL Varlena 與 TOAST 機制深度解析</a> (in Traditional Chinese)</li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/current/xfunc-c.html#XFUNC-C-V1-CALLING">PostgreSQL: Version 1 Calling Conventions</a></li>
+</ul>
+<p>Chinese version: <a href="/pgrx-calling-convention-deep-dive/">深入 pgrx 呼叫慣例：一個 Rust 值如何進出 PostgreSQL</a></p>
+<p><strong>Author</strong>: Daniel Shih<br /><strong>Permalink</strong>: <a href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/">https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/</a><br /><strong>License</strong>: Unless otherwise stated, all articles on this blog are licensed under <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a>. Please credit the source when reposting!</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">Related Posts</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgrx-calling-convention-deep-dive/" rel="bookmark">深入 pgrx 呼叫慣例：一個 Rust 值如何進出 PostgreSQL</a></div>
+        <div class="popular-posts-excerpt"><p>用一個最簡單的 #[pg_extern] 函式當主角，追到 pgrx 最底層的 ABI trait，把 Rust 型別與 PostgreSQL Datum 之間的完整轉換機制講清楚。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgrx-postgresql-extension-mechanism-deep-dive/" rel="bookmark">深入 pgrx 機制：用 Rust 撰寫 PostgreSQL Extension 的底層原理與實戰</a></div>
+        <div class="popular-posts-excerpt"><p>從零開始拆解 pgrx 如何讓 Rust 與 C 寫的 PostgreSQL 完美互通,並以 timescale-extension-utils-rs 為例,帶初學者了解 pg_fn!、pg_agg!、Datum 轉換、MemoryContext 與 longjmp 處理的完整機制</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-pidstat-real-time-postgresql-backend-monitoring/" rel="bookmark">pg_pidstat: Real-Time Per-Backend CPU, Memory, and I/O Monitoring for PostgreSQL</a></div>
+        <div class="popular-posts-excerpt"><p>pg_pidstat is a Rust-based PostgreSQL extension that adds real-time per-backend CPU, memory, I/O, and context switch monitoring via a single SQL view.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-where-guard-rust-postgresql-extension/" rel="bookmark">Building Safe PostgreSQL Extensions with Rust - Introducing pg_where_guard</a></div>
+        <div class="popular-posts-excerpt"><p>pg_where_guard is a Rust/pgrx PostgreSQL extension that blocks unsafe UPDATE and DELETE without WHERE clauses, preventing accidental data loss</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/redis-fdw-rs/" rel="bookmark">【開源介紹】redis_fdw_rs：讓 PostgreSQL 直接查 Redis 的 FDW 擴充套件（Rust 編寫）</a></div>
+        <div class="popular-posts-excerpt"><p>介紹開源專案 redis_fdw_rs，使用 Rust 與 pgrx 實作的 Redis FDW，讓 PostgreSQL 直接查詢 Redis 資料如同操作一般資料表</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/rust-pgrx-extension-fdw/" rel="bookmark">Building a PostgreSQL Foreign Data Wrapper (FDW) in Rust with pgrx</a></div>
+        <div class="popular-posts-excerpt"><p>Learn how to build a PostgreSQL Foreign Data Wrapper (FDW) in Rust using pgrx — query external data sources as regular PostgreSQL tables</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
+        <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-migrator-online-postgresql-migration/" rel="bookmark">pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</a></div>
+        <div class="popular-posts-excerpt"><p>pg_dbmigrator is a Rust CLI for PostgreSQL migration: offline dump/restore and near-zero-downtime online mode via logical replication. Hands-on guide.</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>Welcome to my other publishing channels</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>Topic hub: <a href="https://isdaniel.github.io/topics/rust-pgrx-extensions/">Building PostgreSQL Extensions in Rust with pgrx</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Rust/" rel="tag"># Rust</a>
+              <a href="/tags/pgrx/" rel="tag"># pgrx</a>
+              <a href="/tags/Datum/" rel="tag"># Datum</a>
+              <a href="/tags/FFI/" rel="tag"># FFI</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-18-async-io-skip-scan-deep-dive-en/" rel="prev" title="PostgreSQL 18 Deep Dive: How Asynchronous I/O (AIO) and B-tree Skip Scan Change the Read Path">
+      <i class="fa fa-chevron-left"></i> PostgreSQL 18 Deep Dive: How Asynchronous I/O (AIO) and B-tree Skip Scan Change the Read Path
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          Table of Contents
+        </li>
+        <li class="sidebar-nav-overview">
+          Overview
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#Introduction"><span class="nav-number">1.</span> <span class="nav-text">Introduction</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#1-The-Mental-Model-Datum-as-a-Universal-Envelope"><span class="nav-number">2.</span> <span class="nav-text">1. The Mental Model: Datum as a Universal Envelope</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#2-Meet-the-Protagonist"><span class="nav-number">3.</span> <span class="nav-text">2. Meet the Protagonist</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#3-What-the-pg-extern-Macro-Generates"><span class="nav-number">4.</span> <span class="nav-text">3. What the #[pg_extern] Macro Generates</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#4-Opening-the-Envelope-FromDatum"><span class="nav-number">5.</span> <span class="nav-text">4. Opening the Envelope: FromDatum</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#5-Sealing-the-Envelope-IntoDatum-%E2%86%92-BoxRet-%E2%86%92-RetAbi"><span class="nav-number">6.</span> <span class="nav-text">5. Sealing the Envelope: IntoDatum → BoxRet → RetAbi</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#5-1-IntoDatum-pure-value-conversion"><span class="nav-number">6.1.</span> <span class="nav-text">5.1 IntoDatum: pure value conversion</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#5-2-BoxRet-wiring-IntoDatum-up-to-the-function-boundary"><span class="nav-number">6.2.</span> <span class="nav-text">5.2 BoxRet: wiring IntoDatum up to the function boundary</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#5-3-NULL-is-a-flag-not-a-value"><span class="nav-number">6.3.</span> <span class="nav-text">5.3 NULL is a flag, not a value</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#6-The-Dirty-Work-RetAbi-Absorbs-SRFs"><span class="nav-number">7.</span> <span class="nav-text">6. The Dirty Work RetAbi Absorbs: SRFs</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#6-1-PostgreSQL%E2%80%99s-SRF-protocol-value-per-call"><span class="nav-number">7.1.</span> <span class="nav-text">6.1 PostgreSQL’s SRF protocol: value-per-call</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#6-2-What-each-RetAbi-method-absorbs"><span class="nav-number">7.2.</span> <span class="nav-text">6.2 What each RetAbi method absorbs</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#6-3-The-two-lifecycles-side-by-side"><span class="nav-number">7.3.</span> <span class="nav-text">6.3 The two lifecycles side by side</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#6-4-Aside-returning-Result"><span class="nav-number">7.4.</span> <span class="nav-text">6.4 Aside: returning Result&lt;T, E&gt;</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#7-The-Argument-Direction-ArgAbi-Symmetric-to-Returns"><span class="nav-number">8.</span> <span class="nav-text">7. The Argument Direction: ArgAbi, Symmetric to Returns</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#7-1-How-the-macro-generates-the-unpacking-statements"><span class="nav-number">8.1.</span> <span class="nav-text">7.1 How the macro generates the unpacking statements</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#7-2-The-ArgAbi-%E2%86%92-FromDatum-wiring"><span class="nav-number">8.2.</span> <span class="nav-text">7.2 The ArgAbi → FromDatum wiring</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#8-Putting-It-Together-The-Four-Trait-Map"><span class="nav-number">9.</span> <span class="nav-text">8. Putting It Together: The Four-Trait Map</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#9-A-Practical-Checklist-for-Would-Be-pgrx-Contributors"><span class="nav-number">10.</span> <span class="nav-text">9. A Practical Checklist for Would-Be pgrx Contributors</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#Conclusion"><span class="nav-number">11.</span> <span class="nav-text">Conclusion</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#References"><span class="nav-number">12.</span> <span class="nav-text">References</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">143</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">81</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">168</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">804k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">12:11</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/";
+    this.page.identifier = "pgrx-calling-convention-deep-dive-en/";
+    this.page.title = "Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>

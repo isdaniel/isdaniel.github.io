@@ -32,7 +32,7 @@
 <meta property="og:locale" content="zh_TW">
 <meta property="og:image" content="https://isdaniel.github.io/images/og/pgrx-calling-convention-deep-dive.png">
 <meta property="article:published_time" content="2026-07-03T13:15:30.000Z">
-<meta property="article:modified_time" content="2026-12-18T10:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-22T09:30:00.000Z">
 <meta property="article:author" content="Daniel Shih">
 <meta property="article:tag" content="Datum">
 <meta property="article:tag" content="FFI">
@@ -124,7 +124,10 @@
   <meta name="google-adsense-account" content="ca-pub-9964202165342528">
 
 <meta name="keywords" content="pgrx,Rust,PostgreSQL,Datum,FromDatum,IntoDatum,ArgAbi,RetAbi,BoxRet,calling-convention,呼叫慣例,SRF,Set-Returning-Function,varlena,TOAST,palloc,MemoryContext,pg_extern">
-<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive/"},"headline":"深入 pgrx 呼叫慣例：一個 Rust 值如何進出 PostgreSQL","description":"用一個最簡單的 #[pg_extern] 函式當主角，追到 pgrx 最底層的 ABI trait，把 Rust 型別與 PostgreSQL Datum 之間的完整轉換機制講清楚。","datePublished":"2026-07-03T13:15:30.000Z","dateModified":"2026-12-18T10:00:00.000Z","wordCount":4125,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"Rust","keywords":"pgrx,Rust,PostgreSQL,Datum,FromDatum,IntoDatum,ArgAbi,RetAbi,BoxRet,calling-convention,呼叫慣例,SRF,Set-Returning-Function,varlena,TOAST,palloc,MemoryContext,pg_extern","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/pgrx-calling-convention-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"Rust","item":"https://isdaniel.github.io/categories/Rust/"},{"@type":"ListItem","position":3,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/Rust/PostgreSQL/"},{"@type":"ListItem","position":4,"name":"pgrx","item":"https://isdaniel.github.io/categories/Rust/PostgreSQL/pgrx/"},{"@type":"ListItem","position":5,"name":"深入 pgrx 呼叫慣例：一個 Rust 值如何進出 PostgreSQL","item":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive/"}]}]}</script>
+<link rel="alternate" hreflang="zh-TW" href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive/">
+<link rel="alternate" hreflang="en" href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/">
+<link rel="alternate" hreflang="x-default" href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive-en/">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive/"},"headline":"深入 pgrx 呼叫慣例：一個 Rust 值如何進出 PostgreSQL","description":"用一個最簡單的 #[pg_extern] 函式當主角，追到 pgrx 最底層的 ABI trait，把 Rust 型別與 PostgreSQL Datum 之間的完整轉換機制講清楚。","datePublished":"2026-07-03T13:15:30.000Z","dateModified":"2026-12-22T09:30:00.000Z","wordCount":4140,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"Rust","keywords":"pgrx,Rust,PostgreSQL,Datum,FromDatum,IntoDatum,ArgAbi,RetAbi,BoxRet,calling-convention,呼叫慣例,SRF,Set-Returning-Function,varlena,TOAST,palloc,MemoryContext,pg_extern","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/pgrx-calling-convention-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"Rust","item":"https://isdaniel.github.io/categories/Rust/"},{"@type":"ListItem","position":3,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/Rust/PostgreSQL/"},{"@type":"ListItem","position":4,"name":"pgrx","item":"https://isdaniel.github.io/categories/Rust/PostgreSQL/pgrx/"},{"@type":"ListItem","position":5,"name":"深入 pgrx 呼叫慣例：一個 Rust 值如何進出 PostgreSQL","item":"https://isdaniel.github.io/pgrx-calling-convention-deep-dive/"}]}]}</script>
 </head>
 
 <body itemscope itemtype="http://schema.org/WebPage">
@@ -192,7 +195,7 @@
   </li>
         <li class="menu-item menu-item-archives">
 
-    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">142</span></a>
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">143</span></a>
 
   </li>
         <li class="menu-item menu-item-english">
@@ -276,7 +279,7 @@
                   <i class="fa fa-calendar-check-o"></i>
                 </span>
                 <span class="post-meta-item-text">更新於</span>
-                <time title="修改時間：2026-12-18 18:00:00" datetime="2026-12-18T18:00:00+08:00">2026-12-18</time>
+                <time title="修改時間：2026-12-22 17:30:00" datetime="2026-12-22T17:30:00+08:00">2026-12-22</time>
               </span>
             <span class="post-meta-item">
               <span class="post-meta-item-icon">
@@ -316,14 +319,14 @@
                 <i class="fa fa-file-word-o"></i>
               </span>
                 <span class="post-meta-item-text">文章字數：</span>
-              <span>11k</span>
+              <span>12k</span>
             </span>
             <span class="post-meta-item" title="所需閱讀時間">
               <span class="post-meta-item-icon">
                 <i class="fa fa-clock-o"></i>
               </span>
                 <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
-              <span>10 分鐘</span>
+              <span>11 分鐘</span>
             </span>
             <div class="post-description">用一個最簡單的 #[pg_extern] 函式當主角，追到 pgrx 最底層的 ABI trait，把 Rust 型別與 PostgreSQL Datum 之間的完整轉換機制講清楚。</div>
 
@@ -579,6 +582,7 @@
 <li><a href="/postgresql-varlena-toast-deep-dive/">PostgreSQL Varlena 與 TOAST 機制深度解析</a></li>
 <li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/current/xfunc-c.html#XFUNC-C-V1-CALLING">PostgreSQL: Version 1 Calling Conventions</a></li>
 </ul>
+<p>English version: <a href="/pgrx-calling-convention-deep-dive-en/">Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL</a></p>
 <p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/pgrx-calling-convention-deep-dive/">https://isdaniel.github.io/pgrx-calling-convention-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
 
     </div>
@@ -592,6 +596,10 @@
     <li class="popular-posts-item">
       <div class="popular-posts-title"><a href="/pgrx-postgresql-extension-mechanism-deep-dive/" rel="bookmark">深入 pgrx 機制：用 Rust 撰寫 PostgreSQL Extension 的底層原理與實戰</a></div>
         <div class="popular-posts-excerpt"><p>從零開始拆解 pgrx 如何讓 Rust 與 C 寫的 PostgreSQL 完美互通,並以 timescale-extension-utils-rs 為例,帶初學者了解 pg_fn!、pg_agg!、Datum 轉換、MemoryContext 與 longjmp 處理的完整機制</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pgrx-calling-convention-deep-dive-en/" rel="bookmark">Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL</a></div>
+        <div class="popular-posts-excerpt"><p>Tracing one #[pg_extern] function down to pgrx's ABI traits: how Rust types convert to and from PostgreSQL Datums via FromDatum, IntoDatum, ArgAbi, and RetAbi.</p></div>
     </li>
     <li class="popular-posts-item">
       <div class="popular-posts-title"><a href="/pg-pidstat-real-time-postgresql-backend-monitoring/" rel="bookmark">pg_pidstat: Real-Time Per-Backend CPU, Memory, and I/O Monitoring for PostgreSQL</a></div>
@@ -616,10 +624,6 @@
     <li class="popular-posts-item">
       <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
         <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
-    </li>
-    <li class="popular-posts-item">
-      <div class="popular-posts-title"><a href="/pg-migrator-online-postgresql-migration/" rel="bookmark">pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</a></div>
-        <div class="popular-posts-excerpt"><p>pg_dbmigrator is a Rust CLI for PostgreSQL migration: offline dump/restore and near-zero-downtime online mode via logical replication. Hands-on guide.</p></div>
     </li>
   </ul>
 <div style="text-align: center;">
@@ -754,7 +758,7 @@
       <div class="site-state-item site-state-posts">
           <a href="/archives/">
         
-          <span class="site-state-item-count">142</span>
+          <span class="site-state-item-count">143</span>
           <span class="site-state-item-name">文章</span>
         </a>
       </div>
@@ -821,12 +825,12 @@ Certifications：
     <span class="post-meta-item-icon">
       <i class="fa fa-area-chart"></i>
     </span>
-    <span title="總字數">785k</span>
+    <span title="總字數">804k</span>
     <span class="post-meta-divider">|</span>
     <span class="post-meta-item-icon">
       <i class="fa fa-coffee"></i>
     </span>
-    <span title="所需總閱讀時間">11:54</span>
+    <span title="所需總閱讀時間">12:11</span>
 </div>
   <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
   </div>
