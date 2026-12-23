@@ -1,0 +1,802 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="XID 只有 32 位元，比較是環形的：不 freeze，20 億個交易後舊資料會「變成未來」而消失。本文拆 freeze 機制、四個年齡門檻與 age() 監控判讀，附可重現 SQL。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="XID 只有 32 位元，比較是環形的：不 freeze，20 億個交易後舊資料會「變成未來」而消失。本文拆 freeze 機制、四個年齡門檻與 age() 監控判讀，附可重現 SQL。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-xid-wraparound-freeze-deep-dive.png">
+<meta property="article:published_time" content="2026-12-23T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-23T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Autovacuum">
+<meta property="article:tag" content="MVCC">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Vacuum">
+<meta property="article:tag" content="XID">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-xid-wraparound-freeze-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看 | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,XID wraparound,transaction ID,freeze,relfrozenxid,datfrozenxid,autovacuum_freeze_max_age,vacuum_freeze_min_age,aggressive vacuum,anti-wraparound,multixact">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/"},"headline":"PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看","description":"XID 只有 32 位元，比較是環形的：不 freeze，20 億個交易後舊資料會「變成未來」而消失。本文拆 freeze 機制、四個年齡門檻與 age() 監控判讀，附可重現 SQL。","datePublished":"2026-12-23T01:16:00.000Z","dateModified":"2026-12-23T01:16:00.000Z","wordCount":3470,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,XID wraparound,transaction ID,freeze,relfrozenxid,datfrozenxid,autovacuum_freeze_max_age,vacuum_freeze_min_age,aggressive vacuum,anti-wraparound,multixact","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-xid-wraparound-freeze-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Vacuum","item":"https://isdaniel.github.io/categories/PostgreSQL/Vacuum/"},{"@type":"ListItem","position":4,"name":"PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看","item":"https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">170</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">81</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">144</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-23 09:16:00" datetime="2026-12-23T09:16:00+08:00">2026-12-23</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Vacuum/" rel="index"><span>Vacuum</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-xid-wraparound-freeze-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-xid-wraparound-freeze-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>8.1k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>7 分鐘</span>
+            </span>
+            <div class="post-description">XID 只有 32 位元，比較是環形的：不 freeze，20 億個交易後舊資料會「變成未來」而消失。本文拆 freeze 機制、四個年齡門檻與 age() 監控判讀，附可重現 SQL。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-xid-wraparound-freeze-deep-dive.png">
+        </div>
+        <h2 id="前言：資料還在，但你看不到了"><a href="#前言：資料還在，但你看不到了" class="headerlink" title="前言：資料還在，但你看不到了"></a>前言：資料還在，但你看不到了</h2><p>PostgreSQL 有一個聽起來像都市傳說、但官方文件白紙黑字寫著的失敗模式：<strong>transaction ID wraparound</strong>。官方文件的原話是 catastrophic data loss——然後補一句更冷的：資料其實還在，只是你拿不到。</p>
+<p>它不是磁碟壞掉，也不是 bug，而是 MVCC 設計的數學後果。每個 row version 都帶著插入它的交易編號 <code>xmin</code>；判斷一列「看不看得到」，本質上是拿 <code>xmin</code> 跟目前交易的 XID 比大小。而 XID 只有 32 位元，比較用的是 modulo-2^32 環形算術。理解這件事，你就會理解為什麼 VACUUM 除了清 dead tuple 之外，還有一份不能偷懶的工作：<strong>freeze</strong>。</p>
+<p>dead tuple 回收的基本機制見 <a href="/postgresql-autovacuum/">Postgresql AutoVacuum 介紹</a>，tuple 版本鏈見 <a href="/postgresql-hotupdate-vacuum/">postgresql HOT (heap only tuple) update 深入淺出</a>，會釘住 xmin horizon 的 replication slot 見 <a href="/postgresql-replication-slot-wal-retention-deep-dive/">PostgreSQL Replication Slot 深度解析</a>，整體排查方法見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>；更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>。</p>
+<p>先講結論，後面再證明：</p>
+<ul>
+<li>XID 空間是<strong>環</strong>，不是線。對任何一個正常 XID，有 20 億個 XID 算「過去」、20 億個算「未來」。一列資料被插入後，它在接下來的 20 億個交易內都算過去；超過之後，它會突然「變成未來」而不可見。所以每個 database 的每張表，<strong>至少每 20 億個交易要被 vacuum 一次</strong>——這是官方文件的要求，不是建議。</li>
+<li>Freeze 是解法：VACUUM 把夠舊的 row version 標記為 frozen，視同由特殊 XID <code>FrozenTransactionId</code>（值 2）插入，永遠比所有正常 XID 舊，繞過環形比較。PostgreSQL 9.4 起 freeze 只設 tuple header 的 flag bit（<code>HEAP_XMIN_FROZEN</code>），保留原始 <code>xmin</code> 供鑑識，不改寫欄位。</li>
+<li>你要監控的只有一個核心數字：<code>age(datfrozenxid)</code>。它代表「最舊未 freeze 的 XID 距離現在多遠」。其他所有門檻——50M、150M、200M、1.6B——都是圍繞這個數字設計的階梯。</li>
+</ul>
+<h2 id="一、為什麼-32-位元-XID-是環形比較"><a href="#一、為什麼-32-位元-XID-是環形比較" class="headerlink" title="一、為什麼 32 位元 XID 是環形比較"></a>一、為什麼 32 位元 XID 是環形比較</h2><p>先把數學講清楚，後面所有參數就不用背。</p>
+<p>正常 XID 從 3 開始（0 &#x3D; Invalid、1 &#x3D; Bootstrap、2 &#x3D; Frozen，三個特殊值保留），一路遞增，超過 2^32 就繞回。問題是：繞回之後，新交易的 XID（例如 100）數字上比舊資料的 <code>xmin</code>（例如 4,000,000,000）小。如果用普通整數比較，舊資料會被判定為「在未來插入」而不可見——整個 database 的舊資料一起消失。</p>
+<p>PostgreSQL 的解法是環形比較：兩個 XID 的新舊，用它們在環上的距離判斷。對目前 XID 而言，往回數 20 億個（2^31）以內算過去，往前數 20 億個以內算未來。這在「所有還活著的 XID 都擠在環的一小段弧上」時完全正確——而 freeze 的工作，就是保證這件事永遠成立：把太舊的 row version 移出環形比較的管轄，讓「還沒 freeze 的最舊 XID」永遠不會落後目前 XID 超過 20 億。</p>
+<p>換句話說，wraparound 防護不是在防計數器繞回——計數器繞回是正常、必然、每 42.9 億個交易發生一次的事。它防的是<strong>有未 freeze 的舊 XID 被目前 XID 追上半圈</strong>。</p>
+<p>還有一個常被忽略的推論：XID 消耗速度取決於交易數，不是資料量，也不是時間。一台每秒跑 5,000 個短交易的系統，一天就消耗 4.32 億個 XID，20 億的跑道只有約 4.6 天（此為算術推導，實際速率請用自己的 <code>pg_stat_database.xact_commit + xact_rollback</code> 取樣，本文不編造 benchmark）。反過來，一台一天只有幾萬個交易的系統，跑道以年計。<strong>所以監控要用 age 的變化率換算剩餘時間，不能只看 age 的絕對值。</strong></p>
+<h2 id="二、Freeze-到底做了什麼：relfrozenxid-與-datfrozenxid"><a href="#二、Freeze-到底做了什麼：relfrozenxid-與-datfrozenxid" class="headerlink" title="二、Freeze 到底做了什麼：relfrozenxid 與 datfrozenxid"></a>二、Freeze 到底做了什麼：relfrozenxid 與 datfrozenxid</h2><p>VACUUM freeze 一列時，不動資料本身，只在 tuple header 設 frozen flag。從此這列對所有現在與未來的交易都可見，直到被刪除為止，不再參與 XID 比較。</p>
+<p>為了追蹤「還欠多少 freeze 工作」，系統維護兩個欄位：</p>
+<table>
+<thead>
+<tr>
+<th>欄位</th>
+<th>意義</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>pg_class.relfrozenxid</code></td>
+<td>這張表在上次成功推進它的 VACUUM（通常是 aggressive vacuum）結束時，表內最舊的未 freeze XID</td>
+</tr>
+<tr>
+<td><code>pg_database.datfrozenxid</code></td>
+<td>該 database 內所有表 <code>relfrozenxid</code> 的最小值，即整個 database 的未 freeze 下限</td>
+</tr>
+</tbody></table>
+<p>注意 <code>datfrozenxid</code> 是<strong>下限</strong>（lower bound），不是即時精確值：它只在 VACUUM 更新時重算。<code>age(datfrozenxid)</code> 讀到的是「至少這麼舊」，真實的最舊未 freeze XID 只會比它新或相等。這也是為什麼監控 age 偏保守是對的——它本來就是保守估計。</p>
+<p>另一個實務重點：<strong>只有 VACUUM 能 freeze</strong>。checkpoint 不能、REINDEX 不能、重啟不能、<code>VACUUM FULL</code> 雖然會重寫表但在 wraparound 緊急狀態下反而不能用（它需要分配 XID，見第五節）。而且要推進 <code>datfrozenxid</code>，system catalog 也必須被 vacuum 到，所以緊急處置時官方建議用 superuser 執行 database-wide VACUUM，否則 catalog 會卡住下限。</p>
+<h2 id="三、四個年齡門檻：一座階梯，不要混為一談"><a href="#三、四個年齡門檻：一座階梯，不要混為一談" class="headerlink" title="三、四個年齡門檻：一座階梯，不要混為一談"></a>三、四個年齡門檻：一座階梯，不要混為一談</h2><p>四個名字很像的參數，各看不同的時機。預設值如下（PostgreSQL 18 官方文件）：</p>
+<table>
+<thead>
+<tr>
+<th>參數</th>
+<th>預設</th>
+<th>看的是什麼</th>
+<th>觸發什麼</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>vacuum_freeze_min_age</code></td>
+<td>50,000,000</td>
+<td>單一 row version 的 XID 年齡</td>
+<td>VACUUM 掃到時，夠老的列才 freeze；太年輕的不碰，避免剛 freeze 完就被 update 浪費工</td>
+</tr>
+<tr>
+<td><code>vacuum_freeze_table_age</code></td>
+<td>150,000,000</td>
+<td>表的 <code>relfrozenxid</code> 年齡</td>
+<td>下一次 VACUUM 升級為 <strong>aggressive vacuum</strong>：掃所有非 all-frozen 的 page，包括 all-visible 但未 all-frozen 的 page</td>
+</tr>
+<tr>
+<td><code>autovacuum_freeze_max_age</code></td>
+<td>200,000,000</td>
+<td>表的 <code>relfrozenxid</code> 年齡</td>
+<td><strong>Anti-wraparound autovacuum</strong> 強制啟動——即使 autovacuum 被關閉、即使表一列 dead tuple 都沒有</td>
+</tr>
+<tr>
+<td><code>vacuum_failsafe_age</code></td>
+<td>1,600,000,000</td>
+<td>表的 <code>relfrozenxid</code> 年齡</td>
+<td>最後手段：取消 cost-based delay、跳過 index vacuum、停用 buffer access strategy，全速 freeze</td>
+</tr>
+</tbody></table>
+<p>幾個容易踩的細節：</p>
+<ul>
+<li><strong>一般 VACUUM 不保證推進 <code>relfrozenxid</code>。</strong> 它靠 visibility map 跳過沒有 dead tuple 的 page；那些 page 裡可能躺著很舊但未 freeze 的 XID。只有 aggressive vacuum（掃所有非 all-frozen page）能保證推進。這解釋了經典疑惑：「autovacuum 明明有在跑，為什麼 age 還是一直漲？」——因為它跑的是一般 vacuum，清了 dead tuple，但沒掃到舊 XID 的 page。</li>
+<li><code>vacuum_freeze_table_age</code> 的有效上限被 silently cap 在 <code>0.95 × autovacuum_freeze_max_age</code>，留一點空間讓手動 VACUUM 在 anti-wraparound 觸發前先跑。<code>vacuum_freeze_min_age</code> 有效值被 cap 在 <code>autovacuum_freeze_max_age</code> 的一半。</li>
+<li>PostgreSQL 18 新增 eager freezing：一般 vacuum 會主動掃一些 all-visible 未 all-frozen 的 page 提前 freeze（由 <code>vacuum_max_eager_freeze_failure_rate</code>，預設 0.03 控制失敗容忍），攤平 aggressive vacuum 的尖峰成本。aggressive vacuum 仍然週期性需要，只是要掃的 page 變少。</li>
+<li>調大 <code>autovacuum_freeze_max_age</code> 的代價在磁碟：<code>pg_xact</code>（commit status，每交易 2 bits）與 <code>pg_commit_ts</code>（若開啟 <code>track_commit_timestamp</code>）必須保留到該 horizon。預設 200M 約對應 50MB <code>pg_xact</code>、約 2GB <code>pg_commit_ts</code>；調到上限 20 億則約 0.5GB 與 20GB（官方文件估算）。對超大型靜態表，調大它可以拉長強制 vacuum 間隔，但要先確認這兩個目錄的空間預算。</li>
+</ul>
+<h2 id="四、誰會卡住-freeze：三個-horizon-釘子"><a href="#四、誰會卡住-freeze：三個-horizon-釘子" class="headerlink" title="四、誰會卡住 freeze：三個 horizon 釘子"></a>四、誰會卡住 freeze：三個 horizon 釘子</h2><p>Anti-wraparound vacuum 觸發了卻推進不了 age，通常不是 vacuum 的問題，而是有人釘住了 horizon。官方文件在緊急處置章節列了三個，先查它們再怪 autovacuum：</p>
+<ol>
+<li><strong>Prepared transaction</strong>：<code>pg_prepared_xacts</code> 裡 <code>age(transactionid)</code> 很大的列。兩階段提交的交易在 resolve 前一直佔著 XID，VACUUM 不能 freeze 比它新的……更精確地說，它釘住的 XID 讓 <code>relfrozenxid</code> 無法越過它。處置：commit 或 rollback 掉它。</li>
+<li><strong>長交易 &#x2F; idle in transaction</strong>：<code>pg_stat_activity</code> 裡 <code>age(backend_xid)</code> 或 <code>age(backend_xmin)</code> 很大的 session。一個開了三天的交易，它的 snapshot xmin 釘住所有表。處置：結束它，必要時 <code>pg_terminate_backend</code>。</li>
+<li><strong>Replication slot</strong>：<code>pg_replication_slots</code> 裡 <code>age(xmin)</code> 或 <code>age(catalog_xmin)</code> 很大的 slot——consumer 早就下線、slot 被遺忘的經典形狀。這正是 <a href="/postgresql-replication-slot-wal-retention-deep-dive/">replication slot 深度解析</a> 講的第二種傷害：slot 不只釘 WAL，也釘 XID horizon。處置：確認 owner 後 drop；若 replica 還活著，drop 後它可能需要重建。</li>
+</ol>
+<p>這三者的共同點：<strong>它們都不是表本身的問題，但後果由全 cluster 承擔</strong>。XID 空間是 cluster 共用的，一個 database 的 <code>datfrozenxid</code> 落後，停寫的是整個 cluster（warn&#x2F;stop limit 由所有 database 中最舊的 <code>datfrozenxid</code> 推導）。所以監控要看所有 database，包含沒人連的、包含 <code>template1</code> 這類容易被忘記的。</p>
+<h2 id="五、階梯的盡頭：警告、停寫、與正確的救援順序"><a href="#五、階梯的盡頭：警告、停寫、與正確的救援順序" class="headerlink" title="五、階梯的盡頭：警告、停寫、與正確的救援順序"></a>五、階梯的盡頭：警告、停寫、與正確的救援順序</h2><p>如果 age 一路漲到接近 20 億，系統有兩道硬線（官方文件）：</p>
+<ul>
+<li>距 wraparound 點剩 <strong>4,000 萬</strong>個交易時，開始在 log 發出警告：<code>WARNING: database &quot;mydb&quot; must be vacuumed within ... transactions</code>。</li>
+<li>剩 <strong>300 萬</strong>個時，拒絕分配新 XID：<code>ERROR: database is not accepting commands that assign new transaction IDs to avoid wraparound data loss</code>。已在進行的交易可以繼續，但新交易只能唯讀；寫入與 TRUNCATE 會失敗。VACUUM 本身還能跑。</li>
+</ul>
+<p>救援順序（官方文件現行建議，注意與舊版文件不同）：</p>
+<ol>
+<li>Resolve 舊的 prepared transaction。</li>
+<li>結束長交易。</li>
+<li>Drop 舊 replication slot。</li>
+<li>在目標 database 執行 VACUUM（database-wide 最簡單；趕時間可先 vacuum <code>relfrozenxid</code> 最舊的表）。<strong>不要用 <code>VACUUM FULL</code></strong>——它需要 XID，在此狀態會失敗；<strong>不要用 <code>VACUUM FREEZE</code></strong>——它做超過恢復所需的工作，拖慢救援。</li>
+<li>恢復後把 autovacuum 設定修好，否則只是把鬧鐘按掉。</li>
+</ol>
+<p>特別注意：<strong>不要停 postmaster 進 single-user mode</strong>。舊版文件曾這樣建議，現行官方文件明說通常不必要且不建議——single-user mode 會停用 wraparound 防護本身，更危險。唯一的例外是你想在救援前先 TRUNCATE &#x2F; DROP 不需要的表來省 vacuum 時間，那 300 萬的安全邊際就是留給這個的。</p>
+<p>Multixact 是平行的一套：多個交易同時鎖同一列時，<code>xmax</code> 存的是 multixact ID，同樣 32 位元、同樣需要 freeze（<code>vacuum_multixact_freeze_min_age</code> 預設 5,000,000、<code>autovacuum_multixact_freeze_max_age</code> 預設 400,000,000、<code>vacuum_multixact_failsafe_age</code> 預設 1.6B）。大量 <code>SELECT ... FOR SHARE</code> &#x2F; 外鍵檢查的系統要一併監控 <code>mxid_age(datminmxid)</code>，不要只看 XID 那條線。</p>
+<h2 id="六、可重現驗證與監控查詢"><a href="#六、可重現驗證與監控查詢" class="headerlink" title="六、可重現驗證與監控查詢"></a>六、可重現驗證與監控查詢</h2><p>以下查詢在任何環境可直接跑（唯讀）。數字依環境而異，重點是判讀方法：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 1. 每個 database 的 XID 年齡（核心監控數字）</span></span><br><span class="line"><span class="keyword">SELECT</span> datname,</span><br><span class="line">       age(datfrozenxid) <span class="keyword">AS</span> xid_age,</span><br><span class="line">       mxid_age(datminmxid) <span class="keyword">AS</span> mxid_age,</span><br><span class="line">       datallowconn</span><br><span class="line"><span class="keyword">FROM</span> pg_database</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> age(datfrozenxid) <span class="keyword">DESC</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 2. 最舊的表（含 TOAST，官方文件查詢）</span></span><br><span class="line"><span class="keyword">SELECT</span> c.oid::regclass <span class="keyword">AS</span> table_name,</span><br><span class="line">       greatest(age(c.relfrozenxid), age(t.relfrozenxid)) <span class="keyword">AS</span> age</span><br><span class="line"><span class="keyword">FROM</span> pg_class c</span><br><span class="line"><span class="keyword">LEFT</span> <span class="keyword">JOIN</span> pg_class t <span class="keyword">ON</span> c.reltoastrelid <span class="operator">=</span> t.oid</span><br><span class="line"><span class="keyword">WHERE</span> c.relkind <span class="keyword">IN</span> (<span class="string">&#x27;r&#x27;</span>, <span class="string">&#x27;m&#x27;</span>)</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> age <span class="keyword">DESC</span></span><br><span class="line">LIMIT <span class="number">20</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 3. 三個 horizon 釘子</span></span><br><span class="line"><span class="keyword">SELECT</span> gid, prepared, age(transactionid) <span class="keyword">AS</span> age</span><br><span class="line"><span class="keyword">FROM</span> pg_prepared_xacts <span class="keyword">ORDER</span> <span class="keyword">BY</span> age <span class="keyword">DESC</span>;</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> pid, datname, state, age(backend_xid) <span class="keyword">AS</span> xid_age,</span><br><span class="line">       age(backend_xmin) <span class="keyword">AS</span> xmin_age, xact_start</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> backend_xid <span class="keyword">IS</span> <span class="keyword">NOT NULL</span> <span class="keyword">OR</span> backend_xmin <span class="keyword">IS</span> <span class="keyword">NOT NULL</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> greatest(age(backend_xid), age(backend_xmin)) <span class="keyword">DESC</span> <span class="keyword">NULLS LAST</span>;</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> slot_name, slot_type, active,</span><br><span class="line">       age(xmin) <span class="keyword">AS</span> xmin_age, age(catalog_xmin) <span class="keyword">AS</span> catalog_xmin_age</span><br><span class="line"><span class="keyword">FROM</span> pg_replication_slots;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 4. 目前四個門檻設定</span></span><br><span class="line"><span class="keyword">SHOW</span> vacuum_freeze_min_age;</span><br><span class="line"><span class="keyword">SHOW</span> vacuum_freeze_table_age;</span><br><span class="line"><span class="keyword">SHOW</span> autovacuum_freeze_max_age;</span><br><span class="line"><span class="keyword">SHOW</span> vacuum_failsafe_age;</span><br></pre></td></tr></table></figure>
+
+<p>判讀原則：</p>
+<ul>
+<li><code>xid_age</code> 小於 <code>autovacuum_freeze_max_age</code>（預設 200M）屬正常區間；超過代表 anti-wraparound vacuum 已在跑或跑不動，要查第四節的三個釘子，而不是等它自己好。</li>
+<li>把 age 除以你的 XID 消耗速率，換算「距離 20 億還有幾天」。速率取樣：對 <code>pg_stat_database</code> 的 <code>xact_commit + xact_rollback</code> 做兩次取樣相減除以間隔。告警門檻用天數定（例如剩餘 &lt; 7 天告警），比用絕對 age 定更貼近真實風險。</li>
+<li>觀察 aggressive vacuum 是否真的在推進：<code>VACUUM (VERBOSE)</code> 或 autovacuum log（<code>log_autovacuum_min_duration</code>）會印 <code>relfrozenxid</code> 推進前後值與 newly frozen pages。age 不降反升 + log 裡 vacuum 一直跑 &#x3D; horizon 被釘住。</li>
+</ul>
+<p>想親手看 freeze 發生（測試環境）：建表插入資料，<code>VACUUM (FREEZE, VERBOSE)</code> 後查 <code>age(relfrozenxid)</code> 應降到接近 0；再用 <code>pageinspect</code> 的 <code>heap_page_items</code> 看 tuple 的 <code>t_infomask</code> 是否帶 frozen flag。注意 <code>VACUUM FREEZE</code> 只適合測試與刻意的一次性場景，生產環境靠門檻階梯自然運作，不要排程無腦 FREEZE 全庫——它會 freeze 還會被改的列，製造無謂的 WAL 與 I&#x2F;O。</p>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> 監控所有 database 的 <code>age(datfrozenxid)</code> 與 <code>mxid_age(datminmxid)</code>，含沒人連的 database；告警用「換算剩餘天數」定門檻，不只看絕對值。</li>
+<li><input disabled="" type="checkbox"> 確認 autovacuum 沒被關閉；知道 anti-wraparound vacuum 即使關閉 autovacuum 也會強制觸發——它觸發代表你已經欠債，不是系統在幫你省事。</li>
+<li><input disabled="" type="checkbox"> age 超過 <code>autovacuum_freeze_max_age</code> 還不降時，先查 prepared transaction、長交易、replication slot 三個釘子，再查 autovacuum 參數。</li>
+<li><input disabled="" type="checkbox"> 大型靜態表評估調大 <code>autovacuum_freeze_max_age</code> 拉長強制 vacuum 間隔前，先算 <code>pg_xact</code> &#x2F; <code>pg_commit_ts</code> 空間代價。</li>
+<li><input disabled="" type="checkbox"> 不要排程 <code>VACUUM FREEZE</code> 全庫；讓 50M&#x2F;150M&#x2F;200M 階梯運作，PG18 的 eager freezing 會攤平尖峰。</li>
+<li><input disabled="" type="checkbox"> log 告警接上 <code>must be vacuumed within</code> 警告字串；看到它代表只剩 4,000 萬個交易，是事故不是提醒。</li>
+<li><input disabled="" type="checkbox"> 演練救援順序：resolve prepared → 結束長交易 → drop slot → superuser database-wide VACUUM；不用 <code>VACUUM FULL</code>、不用 <code>VACUUM FREEZE</code>、不進 single-user mode。</li>
+<li><input disabled="" type="checkbox"> 下線 CDC &#x2F; replication consumer 時 drop slot 寫進流程（同 replication slot 文）；遺忘的 slot 同時釘 WAL 與 XID horizon。</li>
+<li><input disabled="" type="checkbox"> 大量共享列鎖（<code>FOR SHARE</code>、外鍵）的系統額外監控 multixact age，不要只看 XID。</li>
+</ul>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/routine-vacuuming.html">PostgreSQL 文件：Routine Vacuuming（24.1.5 Preventing Transaction ID Wraparound Failures）</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-vacuum.html">PostgreSQL 文件：Vacuuming 設定（vacuum_freeze_min_age &#x2F; vacuum_failsafe_age 等）</a></li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/">https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-hotupdate-vacuum/" rel="bookmark">postgresql HOT (heap only tuple) update 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL HOT (Heap Only Tuple) update 機制，了解更新資料時如何在 Heap Table 建立新版本、舊版本如何透過 VACUUM 回收，以及 HOT update 如何減少索引維護開銷提升效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently-en/" rel="bookmark">PostgreSQL 19 REPACK: VACUUM FULL Without the Downtime — and What It Costs</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 REPACK (CONCURRENTLY) rewrites a bloated table while reads/writes continue, brief ACCESS EXCLUSIVE lock at swap. Limits vs pg_repack.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently/" rel="bookmark">PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 新增 REPACK (CONCURRENTLY)：大部分時間不擋讀寫、最後換檔短暫獨佔鎖即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。對照舊工具與限制。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-autovacuum/" rel="bookmark">Postgresql AutoVacuum 介紹</a></div>
+        <div class="popular-posts-excerpt"><p>深入介紹 PostgreSQL AutoVacuum 機制，解析 dead tuple 回收、MVCC 與 autovacuum worker 運作原理，了解為什麼 AutoVacuum 是 PostgreSQL 最重要的背景維護機制</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive/" rel="bookmark">PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來</a></div>
+        <div class="popular-posts-excerpt"><p>pg_wal 一直長、max_wal_size 形同虛設，多半是沒人消費的 replication slot 釘住 restart_lsn。本文拆三個保留機制、wal_status 四狀態與兩個保險絲的取捨，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
+        <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/map-theory/" rel="bookmark">資料庫查詢核心概念-地圖理論</a></div>
+        <div class="popular-posts-excerpt"><p>深入理解資料庫查詢優化器運作原理：用地圖理論解析 PostgreSQL 執行計畫生成機制，從 Parser、Planner 到 Executor，掌握統計資訊與成本估算，優化 SQL 查詢效能</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Vacuum/" rel="tag"># Vacuum</a>
+              <a href="/tags/MVCC/" rel="tag"># MVCC</a>
+              <a href="/tags/XID/" rel="tag"># XID</a>
+              <a href="/tags/Autovacuum/" rel="tag"># Autovacuum</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/pgrx-calling-convention-deep-dive-en/" rel="prev" title="Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL">
+      <i class="fa fa-chevron-left"></i> Inside the pgrx Calling Convention: How a Rust Value Enters and Leaves PostgreSQL
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E8%B3%87%E6%96%99%E9%82%84%E5%9C%A8%EF%BC%8C%E4%BD%86%E4%BD%A0%E7%9C%8B%E4%B8%8D%E5%88%B0%E4%BA%86"><span class="nav-number">1.</span> <span class="nav-text">前言：資料還在，但你看不到了</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81%E7%82%BA%E4%BB%80%E9%BA%BC-32-%E4%BD%8D%E5%85%83-XID-%E6%98%AF%E7%92%B0%E5%BD%A2%E6%AF%94%E8%BC%83"><span class="nav-number">2.</span> <span class="nav-text">一、為什麼 32 位元 XID 是環形比較</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81Freeze-%E5%88%B0%E5%BA%95%E5%81%9A%E4%BA%86%E4%BB%80%E9%BA%BC%EF%BC%9Arelfrozenxid-%E8%88%87-datfrozenxid"><span class="nav-number">3.</span> <span class="nav-text">二、Freeze 到底做了什麼：relfrozenxid 與 datfrozenxid</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81%E5%9B%9B%E5%80%8B%E5%B9%B4%E9%BD%A1%E9%96%80%E6%AA%BB%EF%BC%9A%E4%B8%80%E5%BA%A7%E9%9A%8E%E6%A2%AF%EF%BC%8C%E4%B8%8D%E8%A6%81%E6%B7%B7%E7%82%BA%E4%B8%80%E8%AB%87"><span class="nav-number">4.</span> <span class="nav-text">三、四個年齡門檻：一座階梯，不要混為一談</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81%E8%AA%B0%E6%9C%83%E5%8D%A1%E4%BD%8F-freeze%EF%BC%9A%E4%B8%89%E5%80%8B-horizon-%E9%87%98%E5%AD%90"><span class="nav-number">5.</span> <span class="nav-text">四、誰會卡住 freeze：三個 horizon 釘子</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E9%9A%8E%E6%A2%AF%E7%9A%84%E7%9B%A1%E9%A0%AD%EF%BC%9A%E8%AD%A6%E5%91%8A%E3%80%81%E5%81%9C%E5%AF%AB%E3%80%81%E8%88%87%E6%AD%A3%E7%A2%BA%E7%9A%84%E6%95%91%E6%8F%B4%E9%A0%86%E5%BA%8F"><span class="nav-number">6.</span> <span class="nav-text">五、階梯的盡頭：警告、停寫、與正確的救援順序</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E9%A9%97%E8%AD%89%E8%88%87%E7%9B%A3%E6%8E%A7%E6%9F%A5%E8%A9%A2"><span class="nav-number">7.</span> <span class="nav-text">六、可重現驗證與監控查詢</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">144</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">81</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">170</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">812k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">12:18</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/";
+    this.page.identifier = "postgresql-xid-wraparound-freeze-deep-dive/";
+    this.page.title = "PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
