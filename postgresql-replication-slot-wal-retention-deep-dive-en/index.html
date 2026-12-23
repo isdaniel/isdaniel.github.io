@@ -1,0 +1,828 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="pg_wal keeps growing and max_wal_size seems ignored? An unconsumed replication slot is pinning restart_lsn. Three retention mechanisms, wal_status, and both safety valves.">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="pg_wal keeps growing and max_wal_size seems ignored? An unconsumed replication slot is pinning restart_lsn. Three retention mechanisms, wal_status, and both safety valves.">
+<meta property="og:locale" content="en_US">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-replication-slot-wal-retention-deep-dive.png">
+<meta property="article:published_time" content="2026-12-23T06:00:00.000Z">
+<meta property="article:modified_time" content="2026-12-23T06:00:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="CDC">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Replication">
+<meta property="article:tag" content="Vacuum">
+<meta property="article:tag" content="WAL">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-replication-slot-wal-retention-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,replication slot,pg_replication_slots,restart_lsn,confirmed_flush_lsn,max_slot_wal_keep_size,idle_replication_slot_timeout,wal_status,catalog_xmin,WAL retention,logical decoding,CDC">
+<link rel="alternate" hreflang="zh-TW" href="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/">
+<link rel="alternate" hreflang="en" href="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/">
+<link rel="alternate" hreflang="x-default" href="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/"},"headline":"PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It","description":"pg_wal keeps growing and max_wal_size seems ignored? An unconsumed replication slot is pinning restart_lsn. Three retention mechanisms, wal_status, and both safety valves.","datePublished":"2026-12-23T06:00:00.000Z","dateModified":"2026-12-23T06:00:00.000Z","wordCount":2215,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/","inLanguage":"en","articleSection":"PostgreSQL","keywords":"PostgreSQL,replication slot,pg_replication_slots,restart_lsn,confirmed_flush_lsn,max_slot_wal_keep_size,idle_replication_slot_timeout,wal_status,catalog_xmin,WAL retention,logical decoding,CDC","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-replication-slot-wal-retention-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"WAL","item":"https://isdaniel.github.io/categories/PostgreSQL/WAL/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It","item":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">170</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">81</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">145</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="en">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">Posted on</span>
+
+              <time title="Created: 2026-12-23 14:00:00" datetime="2026-12-23T14:00:00+08:00">2026-12-23</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">In</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  , 
+                <span>
+                  <a href="/categories/PostgreSQL/WAL/" rel="index"><span>WAL</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus: </span>
+    
+    <a title="disqus" href="/postgresql-replication-slot-wal-retention-deep-dive-en/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-replication-slot-wal-retention-deep-dive-en/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="Symbols count in article">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">Symbols count in article: </span>
+              <span>13k</span>
+            </span>
+            <span class="post-meta-item" title="Reading time">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">Reading time &asymp;</span>
+              <span>12 mins.</span>
+            </span>
+            <div class="post-description">pg_wal keeps growing and max_wal_size seems ignored? An unconsumed replication slot is pinning restart_lsn. Three retention mechanisms, wal_status, and both safety valves.</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-replication-slot-wal-retention-deep-dive.png">
+        </div>
+        <h2 id="Introduction-when-the-disk-alert-fires-the-culprit-is-usually-not-in-your-tables"><a href="#Introduction-when-the-disk-alert-fires-the-culprit-is-usually-not-in-your-tables" class="headerlink" title="Introduction: when the disk alert fires, the culprit is usually not in your tables"></a>Introduction: when the disk alert fires, the culprit is usually not in your tables</h2><p>You get paged at 3 a.m. for disk usage, log in, and find <code>pg_wal</code> taking up hundreds of gigabytes. <code>max_wal_size</code> is set to 1GB, checkpoints are running normally, so why do WAL segments only ever accumulate? A manual <code>CHECKPOINT</code> doesn’t reclaim them either. This is one of the classic PostgreSQL operations incidents, and the answer is almost always the same: <strong>a replication slot has no consumer, its <code>restart_lsn</code> is pinned in the past, and checkpoint dares not recycle any WAL after it.</strong></p>
+<p>The nastier part: a slot pins more than WAL files. A logical slot also pins <code>catalog_xmin</code>; a physical slot pins <code>xmin</code> through hot standby feedback. One forgotten CDC slot can simultaneously fill the disk, stop VACUUM from removing dead tuples, and bloat your tables — and you spend hours tuning autovacuum parameters, because autovacuum was never the problem.</p>
+<p>For WAL write and recovery mechanics see <a href="/postgresql-wal-introduce/">PostgreSQL WAL (Write-Ahead Logging)</a> (Chinese), dead tuple reclamation in <a href="/postgresql-autovacuum/">PostgreSQL AutoVacuum</a> (Chinese), a Rust implementation consuming logical replication in <a href="/pg-walstream-rust-postgresql-wal-streaming/">pg-walstream: High-Performance PostgreSQL WAL Streaming in Rust</a>, and the broader troubleshooting workflow in my <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL performance troubleshooting playbook</a> (Chinese); more on this theme in <a href="/topics/postgresql-wal-replication-cdc/">PostgreSQL WAL, Logical Replication and CDC</a>.</p>
+<p>Conclusions first, proof after:</p>
+<ul>
+<li>A replication slot is a “no data loss” promise whose price is <strong>unbounded retention by default</strong>: <code>max_slot_wal_keep_size</code> defaults to <code>-1</code> (unlimited) and <code>idle_replication_slot_timeout</code> (new in PostgreSQL 18) defaults to <code>0</code> (disabled). Both safety valves ship turned off.</li>
+<li>To judge whether a slot is dangerous, don’t just look at <code>active</code>. Look at three numbers: how far <code>restart_lsn</code> lags behind, what <code>wal_status</code> says, and how long <code>inactive_since</code> has been.</li>
+<li>A cap is not free: when <code>max_slot_wal_keep_size</code> trips, the slot is invalidated (<code>wal_status = &#39;lost&#39;</code>), the consumer cannot resume, and you must rebuild the slot and resync. You are choosing between “the primary’s disk fills up” and “the consumer needs a resync” — decide in advance, and alert on both sides.</li>
+</ul>
+<h2 id="1-What-a-slot-actually-retains-three-horizons"><a href="#1-What-a-slot-actually-retains-three-horizons" class="headerlink" title="1. What a slot actually retains: three horizons"></a>1. What a slot actually retains: three horizons</h2><p>A slot is a cluster-level, crash-safe persistent object (its state lives under <code>pg_replslot/</code> and survives restarts). It imposes three kinds of retention on the primary, all visible in <code>pg_replication_slots</code>:</p>
+<table>
+<thead>
+<tr>
+<th>Column</th>
+<th>What it retains</th>
+<th>Consequence of being pinned</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>restart_lsn</code></td>
+<td>The oldest WAL the consumer may still need</td>
+<td>Checkpoint cannot recycle WAL segments after this LSN; <code>pg_wal</code> grows monotonically</td>
+</tr>
+<tr>
+<td><code>xmin</code></td>
+<td>The oldest transaction the slot needs retained</td>
+<td>VACUUM cannot remove tuples deleted after this transaction (for physical slots this mainly comes from standby hot standby feedback)</td>
+</tr>
+<tr>
+<td><code>catalog_xmin</code></td>
+<td>The oldest transaction whose system catalog state logical decoding needs</td>
+<td>VACUUM cannot remove catalog tuples deleted after this transaction; frequent DDL bloats the catalog</td>
+</tr>
+</tbody></table>
+<p>Why does a logical slot need <code>catalog_xmin</code>? Logical decoding translates heap changes in WAL back into “which table, which column, what type” after the fact, and that translation needs the catalog as it was at the time. If the old catalog versions get vacuumed away, decoding errors out or fails outright. So a logical slot pins the catalog horizon from the moment it is created, until the consumer keeps confirming progress.</p>
+<p>This explains a common misdiagnosis: tables bloat, autovacuum runs constantly but <code>n_dead_tup</code> won’t drop, and the log shows very few <code>removing dead row versions</code>. Before tuning <code>autovacuum_vacuum_scale_factor</code>, check whether some slot’s <code>xmin</code> &#x2F; <code>catalog_xmin</code> is stuck far in the past (query in section 6).</p>
+<h2 id="2-restart-lsn-vs-confirmed-flush-lsn-don’t-confuse-the-two-LSNs"><a href="#2-restart-lsn-vs-confirmed-flush-lsn-don’t-confuse-the-two-LSNs" class="headerlink" title="2. restart_lsn vs confirmed_flush_lsn: don’t confuse the two LSNs"></a>2. restart_lsn vs confirmed_flush_lsn: don’t confuse the two LSNs</h2><p>A logical slot has two easily confused LSNs:</p>
+<ul>
+<li><strong><code>confirmed_flush_lsn</code></strong>: the position the consumer has confirmed receiving. Transactions committed before this LSN have been sent out and cannot be taken back. It represents <em>progress</em>.</li>
+<li><strong><code>restart_lsn</code></strong>: the oldest WAL the primary must still retain. It represents the <em>retention floor</em>, and is always less than or equal to <code>confirmed_flush_lsn</code>.</li>
+</ul>
+<p>A gap between the two is normal: decoding needs to restart from a consistent point, so the primary must retain enough WAL to rebuild a snapshot. But a gap that <strong>keeps widening</strong> is a warning sign, with two common causes:</p>
+<ol>
+<li><strong>The consumer stopped or is slow</strong>: <code>confirmed_flush_lsn</code> doesn’t move, so neither does <code>restart_lsn</code>, and WAL piles up. This is the most common incident.</li>
+<li><strong>A long-running transaction hasn’t ended</strong>: even with the consumer acking normally, a transaction that stays uncommitted for a long time prevents decoding’s candidate xmin from advancing, pinning <code>restart_lsn</code> near where that transaction started. The symptom is <code>confirmed_flush_lsn</code> advancing while <code>restart_lsn</code> stands still — restarting the consumer won’t help; find the long transaction (a session in <code>pg_stat_activity</code> with an old <code>xact_start</code>, or a prepared transaction).</li>
+</ol>
+<p>Physical slots have no <code>confirmed_flush_lsn</code> (it is NULL), only <code>restart_lsn</code>, and the logic is the same: the longer a standby is disconnected, the more the primary retains.</p>
+<h2 id="3-The-four-wal-status-states-the-slot’s-health-light"><a href="#3-The-four-wal-status-states-the-slot’s-health-light" class="headerlink" title="3. The four wal_status states: the slot’s health light"></a>3. The four wal_status states: the slot’s health light</h2><p><code>pg_replication_slots.wal_status</code> is the officially defined four-state signal; monitoring should key off it directly instead of guessing:</p>
+<table>
+<thead>
+<tr>
+<th><code>wal_status</code></th>
+<th>Meaning</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>reserved</code></td>
+<td>The required WAL is within <code>max_wal_size</code>; checkpoint would retain it anyway</td>
+<td>Normal</td>
+</tr>
+<tr>
+<td><code>extended</code></td>
+<td>Beyond <code>max_wal_size</code>, retained extra because of the slot (or <code>wal_keep_size</code>)</td>
+<td>Consumer is lagging; watch the trend</td>
+</tr>
+<tr>
+<td><code>unreserved</code></td>
+<td>Beyond the <code>max_slot_wal_keep_size</code> cap; required WAL will be removed at the next checkpoint. If the consumer catches up in time it can return to <code>reserved</code>&#x2F;<code>extended</code></td>
+<td>Act now: rescue the consumer or accept slot loss</td>
+</tr>
+<tr>
+<td><code>lost</code></td>
+<td>The slot is invalidated and unusable</td>
+<td>Drop and rebuild; consumer resyncs</td>
+</tr>
+</tbody></table>
+<p>The companion column <code>safe_wal_size</code> tells you how much more WAL can be written before the slot goes <code>lost</code>. When <code>max_slot_wal_keep_size = -1</code> (the default) or the slot is already <code>lost</code>, it is NULL — in other words, under the default configuration you don’t even get a number for “how much headroom is left”, which is itself a reason to change the default.</p>
+<p>Since PostgreSQL 17 there is also <code>invalidation_reason</code>: <code>wal_removed</code> (WAL was removed), <code>rows_removed</code> (catalog rows a logical slot needed were removed), <code>wal_level_insufficient</code> (<code>wal_level</code> was lowered below what decoding needs), and <code>idle_timeout</code> (next section). In a post-incident review, read this column first instead of guessing.</p>
+<h2 id="4-The-two-safety-valves-max-slot-wal-keep-size-and-idle-replication-slot-timeout"><a href="#4-The-two-safety-valves-max-slot-wal-keep-size-and-idle-replication-slot-timeout" class="headerlink" title="4. The two safety valves: max_slot_wal_keep_size and idle_replication_slot_timeout"></a>4. The two safety valves: max_slot_wal_keep_size and idle_replication_slot_timeout</h2><h3 id="max-slot-wal-keep-size-PostgreSQL-13-a-limit-on-volume"><a href="#max-slot-wal-keep-size-PostgreSQL-13-a-limit-on-volume" class="headerlink" title="max_slot_wal_keep_size (PostgreSQL 13+, a limit on volume)"></a>max_slot_wal_keep_size (PostgreSQL 13+, a limit on volume)</h3><figure class="highlight ini"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># postgresql.conf, reloadable (sighup context)</span></span><br><span class="line"><span class="attr">max_slot_wal_keep_size</span> = <span class="number">50</span>GB</span><br></pre></td></tr></table></figure>
+
+<p>The semantics are a distance cap: at checkpoint time, if a slot’s <code>restart_lsn</code> lags the current WAL write position by more than this value, the retention floor is pulled forward and the lagging slot is invalidated, leaving <code>invalidating obsolete replication slot</code> in the log. Note its relationship with <code>wal_keep_size</code>: <code>wal_keep_size</code> is an unconditional retention <em>floor</em> (for standbys not using slots, default 0); a slot is only invalidated if it lags beyond that floor. They are not competitors — one is the floor, the other the ceiling.</p>
+<p>How to pick a value? Use a formula, not a feeling:</p>
+<figure class="highlight mipsasm"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">max_slot_wal_keep_size ≈ peak WAL generation rate × consumer outage you are willing to tolerate</span><br><span class="line">                         <span class="keyword">and </span>must <span class="keyword">be </span>&lt; free <span class="keyword">disk </span>− max_wal_size − safety margin</span><br></pre></td></tr></table></figure>
+
+<p>Estimate the WAL rate by sampling <code>wal_bytes</code> from <code>pg_stat_wal</code> during peak hours (measured numbers depend on your environment; this post does not invent benchmarks). And remember: <strong>when the cap trips, the consumer needs a resync</strong>, so <code>wal_status = &#39;lost&#39;</code> must be an alerting event, not “the system handled it automatically, all good”.</p>
+<h3 id="idle-replication-slot-timeout-PostgreSQL-18-a-limit-on-time"><a href="#idle-replication-slot-timeout-PostgreSQL-18-a-limit-on-time" class="headerlink" title="idle_replication_slot_timeout (PostgreSQL 18+, a limit on time)"></a>idle_replication_slot_timeout (PostgreSQL 18+, a limit on time)</h3><figure class="highlight ini"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment"># postgresql.conf, reloadable; 0 = disabled (the default)</span></span><br><span class="line"><span class="attr">idle_replication_slot_timeout</span> = <span class="number">3</span>d</span><br></pre></td></tr></table></figure>
+
+<p>This invalidates slots idle longer than the specified time, counted from <code>inactive_since</code> (when the slot was released). The check happens at checkpoint, so actual invalidation can lag the deadline by up to one <code>checkpoint_timeout</code> (default 5 minutes); a manual <code>CHECKPOINT</code> triggers the check immediately. Two exemptions: slots that retain no WAL, and synced slots on a standby (<code>synced = true</code>, which are designed to sit idle).</p>
+<p>The two valves guard against different incident shapes: <code>max_slot_wal_keep_size</code> defends against “the consumer is connected but can’t keep up while WAL generation is fast”; <code>idle_replication_slot_timeout</code> defends against “the consumer was decommissioned long ago and the slot was forgotten, slowly eating disk”. The latter is especially insidious on low-WAL-rate systems — the volume cap may not trip for months, but the slot’s <code>catalog_xmin</code> stays pinned the whole time. In practice, set both: the volume cap guards the disk, the time cap guards against forgetting, and the time cap must be longer than your longest planned maintenance window (a long weekend shutdown, say), or you’ll come back from maintenance to find your own safety valve shot the slot.</p>
+<p>Version note: <code>idle_replication_slot_timeout</code> doesn’t exist before 17. If your config template is shared across versions, gate it by version, or older servers will refuse to start (unrecognized configuration parameter).</p>
+<h2 id="5-Slot-vs-wal-keep-size-vs-WAL-archive-choosing-a-retention-strategy"><a href="#5-Slot-vs-wal-keep-size-vs-WAL-archive-choosing-a-retention-strategy" class="headerlink" title="5. Slot vs wal_keep_size vs WAL archive: choosing a retention strategy"></a>5. Slot vs wal_keep_size vs WAL archive: choosing a retention strategy</h2><table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Guarantee</th>
+<th>Failure mode</th>
+<th>Good for</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>Replication slot</td>
+<td>Nothing is lost no matter how far the consumer lags (until a safety valve trips)</td>
+<td>Retained WAL fills the disk</td>
+<td>CDC, logical replication, important standbys</td>
+</tr>
+<tr>
+<td><code>wal_keep_size</code></td>
+<td>Fixed retention; predictable disk usage</td>
+<td>A standby lagging beyond the retention must be rebuilt (reclone)</td>
+<td>Standbys with an archive fallback</td>
+</tr>
+<tr>
+<td>WAL archive (PITR)</td>
+<td>WAL moves off the primary’s disk; retention governed by archive policy</td>
+<td>Archive failure accumulates WAL on the primary; restore needs base backup + replay</td>
+<td>Backups, long retention, standby catch-up fallback</td>
+</tr>
+</tbody></table>
+<p>The common mature combination is slot + volume cap + archive: the slot guarantees timeliness, the cap protects the primary, and the archive lets an invalidated standby catch up instead of recloning. A slot with no cap means betting the primary’s availability on every consumer never failing.</p>
+<p>One more recent change: since PostgreSQL 17, a logical slot can be marked as a failover slot (<code>failover = true</code>) and synced to a standby, so logical replication can resume from the new primary after failover. A synced slot on the standby has <code>synced = true</code> and cannot be used for decoding or dropped manually there. When designing HA, include “does the slot survive failover” in your drills, rather than discovering on failover day that CDC is broken.</p>
+<h2 id="6-Reproducible-verification-watch-a-slot-pin-WAL-yourself"><a href="#6-Reproducible-verification-watch-a-slot-pin-WAL-yourself" class="headerlink" title="6. Reproducible verification: watch a slot pin WAL yourself"></a>6. Reproducible verification: watch a slot pin WAL yourself</h2><p>Run this in a test environment (creating a logical slot requires <code>wal_level = logical</code>; physical slots don’t). Numbers vary by environment — the point is observing the state changes:</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 1. Create a logical slot nobody consumes (test_decoding needs a separate</span></span><br><span class="line"><span class="comment">--    install; pgoutput works the same for this demo)</span></span><br><span class="line"><span class="keyword">SELECT</span> pg_create_logical_replication_slot(<span class="string">&#x27;demo_slot&#x27;</span>, <span class="string">&#x27;pgoutput&#x27;</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 2. Generate some WAL</span></span><br><span class="line"><span class="keyword">CREATE TABLE</span> demo <span class="keyword">AS</span> <span class="keyword">SELECT</span> generate_series(<span class="number">1</span>, <span class="number">100000</span>) <span class="keyword">AS</span> id;</span><br><span class="line">CHECKPOINT;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 3. See how much the slot is pinning</span></span><br><span class="line"><span class="keyword">SELECT</span> slot_name, slot_type, active, wal_status,</span><br><span class="line">       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) <span class="keyword">AS</span> retained_wal,</span><br><span class="line">       pg_size_pretty(safe_wal_size) <span class="keyword">AS</span> headroom,</span><br><span class="line">       xmin, catalog_xmin, inactive_since</span><br><span class="line"><span class="keyword">FROM</span> pg_replication_slots;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 4. Set a volume cap and checkpoint; watch wal_status change</span></span><br><span class="line"><span class="comment">--    (first set max_slot_wal_keep_size to a small value in</span></span><br><span class="line"><span class="comment">--     postgresql.conf or via ALTER SYSTEM, then reload)</span></span><br><span class="line">CHECKPOINT;</span><br><span class="line"><span class="keyword">SELECT</span> slot_name, wal_status, invalidation_reason <span class="keyword">FROM</span> pg_replication_slots;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 5. Clean up: a slot must be inactive before it can be dropped</span></span><br><span class="line"><span class="keyword">SELECT</span> pg_drop_replication_slot(<span class="string">&#x27;demo_slot&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<p>Day-to-day monitoring query (run on the primary; wire it into scheduled alerting):</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> slot_name, slot_type, active, wal_status, invalidation_reason,</span><br><span class="line">       pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) <span class="keyword">AS</span> retained_wal,</span><br><span class="line">       pg_size_pretty(safe_wal_size) <span class="keyword">AS</span> headroom,</span><br><span class="line">       clock_timestamp() <span class="operator">-</span> inactive_since <span class="keyword">AS</span> inactive_for,</span><br><span class="line">       xmin, catalog_xmin</span><br><span class="line"><span class="keyword">FROM</span> pg_replication_slots</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) <span class="keyword">DESC</span> <span class="keyword">NULLS LAST</span>;</span><br></pre></td></tr></table></figure>
+
+<p>Alerting suggestions (tune thresholds to your environment): alert immediately on <code>wal_status IN (&#39;unreserved&#39;,&#39;lost&#39;)</code>; alert when <code>active = false</code> and <code>inactive_for</code> exceeds your defined maintenance window; alert when <code>retained_wal</code> as a share of free disk keeps climbing. Monitoring disk usage is the last line of defense; monitoring slots is the first.</p>
+<p>Incident response order: first identify the slot’s owner (who created it, who the consumer is, whether it’s still needed), then decide whether to rescue the consumer, advance the slot, or drop it. If you urgently need to release WAL, <code>pg_replication_slot_advance(&#39;slot_name&#39;, pg_current_wal_lsn())</code> pushes a logical slot forward — but that <strong>discards the changes in between</strong>, so the consumer must afterwards tolerate a data gap or resync; stop the consumer first to avoid races. Dropping an active slot requires <code>pg_terminate_backend(active_pid)</code> first or the drop fails — which is also a reminder: behind an active slot there is a live consumer, and dropping it is a business decision, not housekeeping.</p>
+<h2 id="7-Practical-checklist"><a href="#7-Practical-checklist" class="headerlink" title="7. Practical checklist"></a>7. Practical checklist</h2><ul>
+<li><input disabled="" type="checkbox"> Inventory every slot: name, type, owner, consumer, tolerated outage. A slot with no owner is the next incident.</li>
+<li><input disabled="" type="checkbox"> Set <code>max_slot_wal_keep_size</code> to a finite value (WAL rate × tolerated outage, below your disk margin); don’t leave the <code>-1</code> default.</li>
+<li><input disabled="" type="checkbox"> On PostgreSQL 18+, also set <code>idle_replication_slot_timeout</code>, longer than your longest planned maintenance window; on 17 and below, cover the gap with monitoring alerts.</li>
+<li><input disabled="" type="checkbox"> Monitor <code>pg_replication_slots</code>: <code>wal_status</code>, <code>retained_wal</code>, <code>inactive_for</code>, <code>safe_wal_size</code>; alert on both <code>lost</code> and <code>unreserved</code>.</li>
+<li><input disabled="" type="checkbox"> When tables bloat or vacuum seems ineffective, check slot <code>xmin</code> &#x2F; <code>catalog_xmin</code> before autovacuum parameters.</li>
+<li><input disabled="" type="checkbox"> When <code>confirmed_flush_lsn</code> advances but <code>restart_lsn</code> doesn’t, hunt long transactions and prepared transactions; don’t restart the consumer.</li>
+<li><input disabled="" type="checkbox"> Drill the resync flow after slot invalidation (rebuild slot, fresh snapshot &#x2F; reclone), and confirm the archive can cover standby catch-up.</li>
+<li><input disabled="" type="checkbox"> In HA setups, verify failover slot (17+) and synced slot behavior; include CDC resume in failover drills.</li>
+<li><input disabled="" type="checkbox"> When decommissioning any CDC &#x2F; replication consumer, put “drop the slot” in the decommissioning procedure instead of relying on memory.</li>
+</ul>
+<p>Related reading: <a href="/postgresql-19-repack-concurrently-en/">PostgreSQL 19 REPACK (CONCURRENTLY): reclaiming table bloat without downtime, and what it costs</a>, <a href="/postgresql-18-async-io-skip-scan-deep-dive-en/">PostgreSQL 18 Deep Dive: Asynchronous I&#x2F;O (AIO) and B-tree Skip Scan</a>, and the Chinese original of this post, <a href="/postgresql-replication-slot-wal-retention-deep-dive/">PostgreSQL Replication Slot 深度解析</a>.</p>
+<h2 id="References"><a href="#References" class="headerlink" title="References"></a>References</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/view-pg-replication-slots.html">PostgreSQL documentation: pg_replication_slots</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-replication.html">PostgreSQL documentation: Replication settings (max_slot_wal_keep_size &#x2F; idle_replication_slot_timeout)</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/logicaldecoding.html">PostgreSQL documentation: Logical Decoding</a></li>
+</ul>
+<p><strong>Author</strong>: Daniel Shih<br /><strong>Permalink</strong>: <a href="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/">https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/</a><br /><strong>License</strong>: Unless otherwise stated, all articles on this blog are licensed under <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a>. Please credit the source when reposting!</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">Related Posts</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive/" rel="bookmark">PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來</a></div>
+        <div class="popular-posts-excerpt"><p>pg_wal 一直長、max_wal_size 形同虛設，多半是沒人消費的 replication slot 釘住 restart_lsn。本文拆三個保留機制、wal_status 四狀態與兩個保險絲的取捨，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-walstream-rust-postgresql-wal-streaming/" rel="bookmark">pg-walstream: High-Performance PostgreSQL WAL Streaming in Rust</a></div>
+        <div class="popular-posts-excerpt"><p>A high-performance Rust library for parsing and streaming PostgreSQL WAL messages via logical replication — with load testing results showing 200K+ events/sec.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-migrator-online-postgresql-migration/" rel="bookmark">pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</a></div>
+        <div class="popular-posts-excerpt"><p>pg_dbmigrator is a Rust CLI for PostgreSQL migration: offline dump/restore and near-zero-downtime online mode via logical replication. Hands-on guide.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg2any-rust-introduce/" rel="bookmark">pg2any: A Rust CDC Library for Streaming PostgreSQL Changes to Any Database</a></div>
+        <div class="popular-posts-excerpt"><p>pg2any is a Rust CDC library that streams PostgreSQL changes via logical replication to MySQL, SQL Server, SQLite, or Kafka with crash-safe persistence</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently/" rel="bookmark">PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 新增 REPACK (CONCURRENTLY)：大部分時間不擋讀寫、最後換檔短暫獨佔鎖即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。對照舊工具與限制。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-autovacuum/" rel="bookmark">Postgresql AutoVacuum 介紹</a></div>
+        <div class="popular-posts-excerpt"><p>深入介紹 PostgreSQL AutoVacuum 機制，解析 dead tuple 回收、MVCC 與 autovacuum worker 運作原理，了解為什麼 AutoVacuum 是 PostgreSQL 最重要的背景維護機制</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently-en/" rel="bookmark">PostgreSQL 19 REPACK: VACUUM FULL Without the Downtime — and What It Costs</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 REPACK (CONCURRENTLY) rewrites a bloated table while reads/writes continue, brief ACCESS EXCLUSIVE lock at swap. Limits vs pg_repack.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-hotupdate-vacuum/" rel="bookmark">postgresql HOT (heap only tuple) update 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL HOT (Heap Only Tuple) update 機制，了解更新資料時如何在 Heap Table 建立新版本、舊版本如何透過 VACUUM 回收，以及 HOT update 如何減少索引維護開銷提升效能</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>Welcome to my other publishing channels</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>Topic hub: <a href="https://isdaniel.github.io/topics/postgresql-wal-replication-cdc/">PostgreSQL WAL, Logical Replication and CDC</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/CDC/" rel="tag"># CDC</a>
+              <a href="/tags/WAL/" rel="tag"># WAL</a>
+              <a href="/tags/Vacuum/" rel="tag"># Vacuum</a>
+              <a href="/tags/Replication/" rel="tag"># Replication</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-xid-wraparound-freeze-deep-dive/" rel="prev" title="PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看">
+      <i class="fa fa-chevron-left"></i> PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          Table of Contents
+        </li>
+        <li class="sidebar-nav-overview">
+          Overview
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#Introduction-when-the-disk-alert-fires-the-culprit-is-usually-not-in-your-tables"><span class="nav-number">1.</span> <span class="nav-text">Introduction: when the disk alert fires, the culprit is usually not in your tables</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#1-What-a-slot-actually-retains-three-horizons"><span class="nav-number">2.</span> <span class="nav-text">1. What a slot actually retains: three horizons</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#2-restart-lsn-vs-confirmed-flush-lsn-don%E2%80%99t-confuse-the-two-LSNs"><span class="nav-number">3.</span> <span class="nav-text">2. restart_lsn vs confirmed_flush_lsn: don’t confuse the two LSNs</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#3-The-four-wal-status-states-the-slot%E2%80%99s-health-light"><span class="nav-number">4.</span> <span class="nav-text">3. The four wal_status states: the slot’s health light</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#4-The-two-safety-valves-max-slot-wal-keep-size-and-idle-replication-slot-timeout"><span class="nav-number">5.</span> <span class="nav-text">4. The two safety valves: max_slot_wal_keep_size and idle_replication_slot_timeout</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#max-slot-wal-keep-size-PostgreSQL-13-a-limit-on-volume"><span class="nav-number">5.1.</span> <span class="nav-text">max_slot_wal_keep_size (PostgreSQL 13+, a limit on volume)</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#idle-replication-slot-timeout-PostgreSQL-18-a-limit-on-time"><span class="nav-number">5.2.</span> <span class="nav-text">idle_replication_slot_timeout (PostgreSQL 18+, a limit on time)</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#5-Slot-vs-wal-keep-size-vs-WAL-archive-choosing-a-retention-strategy"><span class="nav-number">6.</span> <span class="nav-text">5. Slot vs wal_keep_size vs WAL archive: choosing a retention strategy</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#6-Reproducible-verification-watch-a-slot-pin-WAL-yourself"><span class="nav-number">7.</span> <span class="nav-text">6. Reproducible verification: watch a slot pin WAL yourself</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#7-Practical-checklist"><span class="nav-number">8.</span> <span class="nav-text">7. Practical checklist</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#References"><span class="nav-number">9.</span> <span class="nav-text">References</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">145</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">81</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">170</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">825k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">12:30</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/";
+    this.page.identifier = "postgresql-replication-slot-wal-retention-deep-dive-en/";
+    this.page.title = "PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
