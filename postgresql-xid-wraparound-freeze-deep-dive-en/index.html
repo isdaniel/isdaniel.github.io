@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="XIDs are 32-bit and compared circularly: without freezing, old rows &#39;become future&#39; after 2 billion transactions. Freeze mechanics, the four age thresholds, and age() monitoring, with reproducible SQL">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL XID Wraparound Deep Dive: Why VACUUM Must Freeze, and How to Read age(datfrozenxid)">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="XIDs are 32-bit and compared circularly: without freezing, old rows &#39;become future&#39; after 2 billion transactions. Freeze mechanics, the four age thresholds, and age() monitoring, with reproducible SQL">
+<meta property="og:locale" content="en_US">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-xid-wraparound-freeze-deep-dive.png">
+<meta property="article:published_time" content="2026-12-23T06:10:00.000Z">
+<meta property="article:modified_time" content="2026-12-23T06:10:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Autovacuum">
+<meta property="article:tag" content="MVCC">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Vacuum">
+<meta property="article:tag" content="XID">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-xid-wraparound-freeze-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL XID Wraparound Deep Dive: Why VACUUM Must Freeze, and How to Read age(datfrozenxid) | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,XID wraparound,transaction ID,freeze,relfrozenxid,datfrozenxid,autovacuum_freeze_max_age,vacuum_freeze_min_age,aggressive vacuum,anti-wraparound,multixact">
+<link rel="alternate" hreflang="zh-TW" href="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive/">
+<link rel="alternate" hreflang="en" href="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/">
+<link rel="alternate" hreflang="x-default" href="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/"},"headline":"PostgreSQL XID Wraparound Deep Dive: Why VACUUM Must Freeze, and How to Read age(datfrozenxid)","description":"XIDs are 32-bit and compared circularly: without freezing, old rows 'become future' after 2 billion transactions. Freeze mechanics, the four age thresholds, and age() monitoring, with reproducible SQL","datePublished":"2026-12-23T06:10:00.000Z","dateModified":"2026-12-23T06:10:00.000Z","wordCount":2370,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/","inLanguage":"en","articleSection":"PostgreSQL","keywords":"PostgreSQL,XID wraparound,transaction ID,freeze,relfrozenxid,datfrozenxid,autovacuum_freeze_max_age,vacuum_freeze_min_age,aggressive vacuum,anti-wraparound,multixact","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-xid-wraparound-freeze-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Vacuum","item":"https://isdaniel.github.io/categories/PostgreSQL/Vacuum/"},{"@type":"ListItem","position":4,"name":"PostgreSQL XID Wraparound Deep Dive: Why VACUUM Must Freeze, and How to Read age(datfrozenxid)","item":"https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">170</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">81</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">147</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="en">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL XID Wraparound Deep Dive: Why VACUUM Must Freeze, and How to Read age(datfrozenxid)
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">Posted on</span>
+
+              <time title="Created: 2026-12-23 14:10:00" datetime="2026-12-23T14:10:00+08:00">2026-12-23</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">In</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  , 
+                <span>
+                  <a href="/categories/PostgreSQL/Vacuum/" rel="index"><span>Vacuum</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus: </span>
+    
+    <a title="disqus" href="/postgresql-xid-wraparound-freeze-deep-dive-en/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-xid-wraparound-freeze-deep-dive-en/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="Symbols count in article">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">Symbols count in article: </span>
+              <span>14k</span>
+            </span>
+            <span class="post-meta-item" title="Reading time">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">Reading time &asymp;</span>
+              <span>13 mins.</span>
+            </span>
+            <div class="post-description">XIDs are 32-bit and compared circularly: without freezing, old rows 'become future' after 2 billion transactions. Freeze mechanics, the four age thresholds, and age() monitoring, with reproducible SQL.</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-xid-wraparound-freeze-deep-dive.png">
+        </div>
+        <h2 id="Introduction-the-data-is-still-there-you-just-can’t-see-it"><a href="#Introduction-the-data-is-still-there-you-just-can’t-see-it" class="headerlink" title="Introduction: the data is still there, you just can’t see it"></a>Introduction: the data is still there, you just can’t see it</h2><p>PostgreSQL has a failure mode that sounds like an urban legend but is written in black and white in the official documentation: <strong>transaction ID wraparound</strong>. The docs call it catastrophic data loss — then add a colder sentence: the data is actually still there, you just can’t get at it.</p>
+<p>It is not a disk failure and not a bug; it is a mathematical consequence of the MVCC design. Every row version carries the ID of the transaction that inserted it, <code>xmin</code>; deciding whether a row is visible is fundamentally a comparison of <code>xmin</code> against the current transaction’s XID. And XIDs are only 32 bits wide, compared with modulo-2^32 circular arithmetic. Understand that, and you understand why VACUUM has a second job it cannot slack on, besides reclaiming dead tuples: <strong>freezing</strong>.</p>
+<p>For dead-tuple reclamation basics see my <a href="/postgresql-autovacuum/">autovacuum introduction</a> (Chinese), for tuple version chains the <a href="/postgresql-hotupdate-vacuum/">HOT update deep dive</a> (Chinese), for replication slots pinning the xmin horizon the <a href="/postgresql-replication-slot-wal-retention-deep-dive/">replication slot deep dive</a> (Chinese), and for reclaiming bloat without downtime the English <a href="/postgresql-19-repack-concurrently-en/">PostgreSQL 19 REPACK (CONCURRENTLY) deep dive</a>; more on this theme in <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>.</p>
+<p>Conclusions first, proof after:</p>
+<ul>
+<li>The XID space is a <strong>ring</strong>, not a line. For any normal XID, 2 billion XIDs count as “the past” and 2 billion as “the future”. A row, once inserted, counts as past for the next 2 billion transactions; beyond that it suddenly “becomes future” and invisible. So every table in every database <strong>must be vacuumed at least once every 2 billion transactions</strong> — that is an official requirement, not a suggestion.</li>
+<li>Freezing is the fix: VACUUM marks sufficiently old row versions as frozen, as if inserted by the special XID <code>FrozenTransactionId</code> (value 2), which is older than every normal XID forever, bypassing the circular comparison. Since PostgreSQL 9.4, freezing only sets a flag bit in the tuple header (<code>HEAP_XMIN_FROZEN</code>) and preserves the original <code>xmin</code> for forensics; it does not rewrite the field.</li>
+<li>There is one core number to monitor: <code>age(datfrozenxid)</code>. It says how far the oldest unfrozen XID is from now. Every other threshold — 50M, 150M, 200M, 1.6B — is a staircase built around that number.</li>
+</ul>
+<h2 id="1-Why-32-bit-XIDs-are-compared-circularly"><a href="#1-Why-32-bit-XIDs-are-compared-circularly" class="headerlink" title="1. Why 32-bit XIDs are compared circularly"></a>1. Why 32-bit XIDs are compared circularly</h2><p>Get the math straight first, and none of the parameters need memorizing.</p>
+<p>Normal XIDs start at 3 (0 &#x3D; Invalid, 1 &#x3D; Bootstrap, 2 &#x3D; Frozen are reserved) and increment, wrapping past 2^32. The problem: after wrapping, a new transaction’s XID (say 100) is numerically smaller than old data’s <code>xmin</code> (say 4,000,000,000). With ordinary integer comparison, the old data would be judged “inserted in the future” and invisible — all the old data in the database would vanish at once.</p>
+<p>PostgreSQL’s answer is circular comparison: which of two XIDs is newer is decided by their distance on the ring. Relative to the current XID, up to 2 billion (2^31) behind counts as past, up to 2 billion ahead counts as future. This is exactly correct as long as “all live XIDs are squeezed onto a small arc of the ring” — and freezing’s job is to guarantee that forever: move row versions that are too old out of the circular comparison’s jurisdiction, so the oldest unfrozen XID never falls more than 2 billion behind the current XID.</p>
+<p>In other words, wraparound protection is not about the counter wrapping — wrapping is normal, inevitable, and happens every 4.29 billion transactions. It protects against <strong>an unfrozen old XID being lapped by half a ring</strong>.</p>
+<p>One often-missed corollary: XID consumption rate depends on transaction count, not data volume or time. A system running 5,000 short transactions per second burns 432 million XIDs a day; the 2-billion runway lasts about 4.6 days (arithmetic derivation — sample your own rate from <code>pg_stat_database.xact_commit + xact_rollback</code>; this post invents no benchmarks). Conversely, a system with only tens of thousands of transactions a day has a runway measured in years. <strong>So monitoring must convert the rate of change of age into remaining time, not just look at the absolute age.</strong></p>
+<h2 id="2-What-freezing-actually-does-relfrozenxid-and-datfrozenxid"><a href="#2-What-freezing-actually-does-relfrozenxid-and-datfrozenxid" class="headerlink" title="2. What freezing actually does: relfrozenxid and datfrozenxid"></a>2. What freezing actually does: relfrozenxid and datfrozenxid</h2><p>When VACUUM freezes a row, it does not touch the data itself; it sets the frozen flag in the tuple header. From then on the row is visible to all current and future transactions until deleted, and no longer participates in XID comparison.</p>
+<p>To track “how much freeze work is still owed”, the system maintains two fields:</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>pg_class.relfrozenxid</code></td>
+<td>The oldest unfrozen XID in the table as of the end of the last VACUUM that successfully advanced it (usually an aggressive vacuum)</td>
+</tr>
+<tr>
+<td><code>pg_database.datfrozenxid</code></td>
+<td>The minimum <code>relfrozenxid</code> across all tables in that database — the database-wide unfrozen floor</td>
+</tr>
+</tbody></table>
+<p>Note that <code>datfrozenxid</code> is a <strong>lower bound</strong>, not a real-time exact value: it is only recomputed when VACUUM updates it. <code>age(datfrozenxid)</code> reads as “at least this old”; the true oldest unfrozen XID is newer or equal. That is also why monitoring age conservatively is correct — it is a conservative estimate by design.</p>
+<p>Another practical point: <strong>only VACUUM can freeze</strong>. CHECKPOINT cannot, REINDEX cannot, restarting cannot, and <code>VACUUM FULL</code>, while it rewrites the table, is unusable in a wraparound emergency (it needs to allocate an XID; see section 5). And to advance <code>datfrozenxid</code>, the system catalogs must be vacuumed too, which is why the official emergency procedure is a database-wide VACUUM as superuser — otherwise the catalogs pin the floor.</p>
+<h2 id="3-The-four-age-thresholds-one-staircase-don’t-conflate-them"><a href="#3-The-four-age-thresholds-one-staircase-don’t-conflate-them" class="headerlink" title="3. The four age thresholds: one staircase, don’t conflate them"></a>3. The four age thresholds: one staircase, don’t conflate them</h2><p>Four similarly named parameters, each watching a different moment. Defaults (PostgreSQL 18 documentation):</p>
+<table>
+<thead>
+<tr>
+<th>Parameter</th>
+<th>Default</th>
+<th>Watches</th>
+<th>Triggers</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>vacuum_freeze_min_age</code></td>
+<td>50,000,000</td>
+<td>A single row version’s XID age</td>
+<td>When VACUUM scans it, only rows old enough get frozen; younger rows are left alone to avoid wasting work freezing rows that are about to be updated</td>
+</tr>
+<tr>
+<td><code>vacuum_freeze_table_age</code></td>
+<td>150,000,000</td>
+<td>The table’s <code>relfrozenxid</code> age</td>
+<td>The next VACUUM is upgraded to an <strong>aggressive vacuum</strong>: it scans every page that is not all-frozen, including all-visible-but-not-all-frozen pages</td>
+</tr>
+<tr>
+<td><code>autovacuum_freeze_max_age</code></td>
+<td>200,000,000</td>
+<td>The table’s <code>relfrozenxid</code> age</td>
+<td><strong>Anti-wraparound autovacuum</strong> is forced to start — even if autovacuum is disabled, even if the table has zero dead tuples</td>
+</tr>
+<tr>
+<td><code>vacuum_failsafe_age</code></td>
+<td>1,600,000,000</td>
+<td>The table’s <code>relfrozenxid</code> age</td>
+<td>Last resort: cost-based delay is cancelled, index vacuuming is skipped, the buffer access strategy is disabled — freeze at full speed</td>
+</tr>
+</tbody></table>
+<p>Details that bite:</p>
+<ul>
+<li><strong>A regular VACUUM does not guarantee advancing <code>relfrozenxid</code>.</strong> It uses the visibility map to skip pages with no dead tuples; those pages may hold very old unfrozen XIDs. Only an aggressive vacuum (scanning all non-all-frozen pages) guarantees progress. This explains the classic puzzle: “autovacuum is clearly running, why does age keep climbing?” — because it runs regular vacuums, clearing dead tuples but never scanning the pages with old XIDs.</li>
+<li>The effective value of <code>vacuum_freeze_table_age</code> is silently capped at <code>0.95 × autovacuum_freeze_max_age</code>, leaving room for a manual VACUUM to run before anti-wraparound kicks in. <code>vacuum_freeze_min_age</code> is effectively capped at half of <code>autovacuum_freeze_max_age</code>.</li>
+<li>PostgreSQL 18 added eager freezing: regular vacuum proactively scans some all-visible, not-all-frozen pages to freeze ahead of time (failure tolerance controlled by <code>vacuum_max_eager_freeze_failure_rate</code>, default 0.03), smoothing the aggressive-vacuum cost spike. Aggressive vacuum is still periodically required, just with fewer pages to scan.</li>
+<li>Raising <code>autovacuum_freeze_max_age</code> costs disk: <code>pg_xact</code> (commit status, 2 bits per transaction) and <code>pg_commit_ts</code> (if <code>track_commit_timestamp</code> is on) must be retained back to that horizon. The 200M default corresponds to roughly 50MB of <code>pg_xact</code> and about 2GB of <code>pg_commit_ts</code>; raising it to the 2-billion maximum means roughly 0.5GB and 20GB (official estimates). For huge static tables, raising it stretches the forced-vacuum interval — but budget those two directories first.</li>
+</ul>
+<h2 id="4-Who-blocks-freezing-three-horizon-pins"><a href="#4-Who-blocks-freezing-three-horizon-pins" class="headerlink" title="4. Who blocks freezing: three horizon pins"></a>4. Who blocks freezing: three horizon pins</h2><p>When anti-wraparound vacuum runs but age won’t advance, the problem is usually not vacuum — someone is pinning the horizon. The documentation’s emergency section lists three; check them before blaming autovacuum:</p>
+<ol>
+<li><strong>Prepared transactions</strong>: rows in <code>pg_prepared_xacts</code> with a large <code>age(transactionid)</code>. A two-phase-commit transaction holds its XID until resolved; more precisely, its pinned XID prevents <code>relfrozenxid</code> from moving past it. Remedy: commit or roll it back.</li>
+<li><strong>Long transactions &#x2F; idle in transaction</strong>: sessions in <code>pg_stat_activity</code> with large <code>age(backend_xid)</code> or <code>age(backend_xmin)</code>. A transaction open for three days pins every table with its snapshot xmin. Remedy: end it, with <code>pg_terminate_backend</code> if necessary.</li>
+<li><strong>Replication slots</strong>: slots in <code>pg_replication_slots</code> with large <code>age(xmin)</code> or <code>age(catalog_xmin)</code> — the classic shape of a consumer that went offline long ago and a slot everyone forgot. This is the second injury from the <a href="/postgresql-replication-slot-wal-retention-deep-dive/">replication slot deep dive</a> (Chinese): a slot pins not only WAL but also the XID horizon. Remedy: drop it after confirming the owner; if the replica is still alive, dropping may force it to be rebuilt.</li>
+</ol>
+<p>The common thread: <strong>none of these is the table’s own problem, but the whole cluster pays</strong>. The XID space is cluster-wide; if one database’s <code>datfrozenxid</code> lags, writes stop for the entire cluster (the warn&#x2F;stop limits are derived from the oldest <code>datfrozenxid</code> across all databases). So monitor every database, including ones nobody connects to, including easily forgotten ones like <code>template1</code>.</p>
+<h2 id="5-The-end-of-the-staircase-warnings-write-stop-and-the-correct-rescue-order"><a href="#5-The-end-of-the-staircase-warnings-write-stop-and-the-correct-rescue-order" class="headerlink" title="5. The end of the staircase: warnings, write stop, and the correct rescue order"></a>5. The end of the staircase: warnings, write stop, and the correct rescue order</h2><p>If age climbs toward 2 billion, there are two hard lines (per the documentation):</p>
+<ul>
+<li>With <strong>40 million</strong> transactions left before the wraparound point, warnings start appearing in the log: <code>WARNING: database &quot;mydb&quot; must be vacuumed within ... transactions</code>.</li>
+<li>With <strong>3 million</strong> left, new XID allocation is refused: <code>ERROR: database is not accepting commands that assign new transaction IDs to avoid wraparound data loss</code>. Transactions already running can continue, but new transactions are read-only; writes and TRUNCATE fail. VACUUM itself can still run.</li>
+</ul>
+<p>Rescue order (current official advice — note it differs from older docs):</p>
+<ol>
+<li>Resolve old prepared transactions.</li>
+<li>End long transactions.</li>
+<li>Drop old replication slots.</li>
+<li>Run VACUUM in the target database (database-wide is simplest; if time is tight, vacuum the tables with the oldest <code>relfrozenxid</code> first). <strong>Do not use <code>VACUUM FULL</code></strong> — it needs an XID and will fail in this state; <strong>do not use <code>VACUUM FREEZE</code></strong> — it does more work than recovery requires and slows the rescue.</li>
+<li>After recovery, fix the autovacuum configuration, or you have only snoozed the alarm.</li>
+</ol>
+<p>Important: <strong>do not stop the postmaster and enter single-user mode</strong>. Older documentation suggested this; current documentation explicitly says it is usually unnecessary and not recommended — single-user mode disables wraparound protection itself, which is more dangerous. The only exception is truncating or dropping unneeded tables before the rescue to save vacuum time; that 3-million safety margin exists for exactly that.</p>
+<p>Multixact is a parallel system: when multiple transactions lock the same row, <code>xmax</code> holds a multixact ID — also 32-bit, also needing freezing (<code>vacuum_multixact_freeze_min_age</code> default 5,000,000, <code>autovacuum_multixact_freeze_max_age</code> default 400,000,000, <code>vacuum_multixact_failsafe_age</code> default 1.6B). Systems with heavy <code>SELECT ... FOR SHARE</code> or foreign-key checks must also monitor <code>mxid_age(datminmxid)</code>, not just the XID line.</p>
+<h2 id="6-Reproducible-verification-and-monitoring-queries"><a href="#6-Reproducible-verification-and-monitoring-queries" class="headerlink" title="6. Reproducible verification and monitoring queries"></a>6. Reproducible verification and monitoring queries</h2><p>These queries run anywhere (read-only). Numbers vary by environment; the interpretation is the point:</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br><span class="line">31</span><br><span class="line">32</span><br><span class="line">33</span><br><span class="line">34</span><br><span class="line">35</span><br><span class="line">36</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 1. XID age per database (the core monitoring number)</span></span><br><span class="line"><span class="keyword">SELECT</span> datname,</span><br><span class="line">       age(datfrozenxid) <span class="keyword">AS</span> xid_age,</span><br><span class="line">       mxid_age(datminmxid) <span class="keyword">AS</span> mxid_age,</span><br><span class="line">       datallowconn</span><br><span class="line"><span class="keyword">FROM</span> pg_database</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> age(datfrozenxid) <span class="keyword">DESC</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 2. Oldest tables (including TOAST; from the official docs)</span></span><br><span class="line"><span class="keyword">SELECT</span> c.oid::regclass <span class="keyword">AS</span> table_name,</span><br><span class="line">       greatest(age(c.relfrozenxid), age(t.relfrozenxid)) <span class="keyword">AS</span> age</span><br><span class="line"><span class="keyword">FROM</span> pg_class c</span><br><span class="line"><span class="keyword">LEFT</span> <span class="keyword">JOIN</span> pg_class t <span class="keyword">ON</span> c.reltoastrelid <span class="operator">=</span> t.oid</span><br><span class="line"><span class="keyword">WHERE</span> c.relkind <span class="keyword">IN</span> (<span class="string">&#x27;r&#x27;</span>, <span class="string">&#x27;m&#x27;</span>)</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> age <span class="keyword">DESC</span></span><br><span class="line">LIMIT <span class="number">20</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 3. The three horizon pins</span></span><br><span class="line"><span class="keyword">SELECT</span> gid, prepared, age(transactionid) <span class="keyword">AS</span> age</span><br><span class="line"><span class="keyword">FROM</span> pg_prepared_xacts <span class="keyword">ORDER</span> <span class="keyword">BY</span> age <span class="keyword">DESC</span>;</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> pid, datname, state, age(backend_xid) <span class="keyword">AS</span> xid_age,</span><br><span class="line">       age(backend_xmin) <span class="keyword">AS</span> xmin_age, xact_start</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> backend_xid <span class="keyword">IS</span> <span class="keyword">NOT NULL</span> <span class="keyword">OR</span> backend_xmin <span class="keyword">IS</span> <span class="keyword">NOT NULL</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> greatest(age(backend_xid), age(backend_xmin)) <span class="keyword">DESC</span> <span class="keyword">NULLS LAST</span>;</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> slot_name, slot_type, active,</span><br><span class="line">       age(xmin) <span class="keyword">AS</span> xmin_age, age(catalog_xmin) <span class="keyword">AS</span> catalog_xmin_age</span><br><span class="line"><span class="keyword">FROM</span> pg_replication_slots;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 4. Current threshold settings</span></span><br><span class="line"><span class="keyword">SHOW</span> vacuum_freeze_min_age;</span><br><span class="line"><span class="keyword">SHOW</span> vacuum_freeze_table_age;</span><br><span class="line"><span class="keyword">SHOW</span> autovacuum_freeze_max_age;</span><br><span class="line"><span class="keyword">SHOW</span> vacuum_failsafe_age;</span><br></pre></td></tr></table></figure>
+
+<p>How to read them:</p>
+<ul>
+<li><code>xid_age</code> below <code>autovacuum_freeze_max_age</code> (default 200M) is the normal range; above it means anti-wraparound vacuum is already running or stuck — check the three pins in section 4 instead of waiting for it to heal itself.</li>
+<li>Divide age by your XID burn rate to get “days until 2 billion”. Sample the rate by taking <code>xact_commit + xact_rollback</code> from <code>pg_stat_database</code> twice and dividing the difference by the interval. Alert on remaining days (e.g. &lt; 7 days), which tracks real risk better than absolute age.</li>
+<li>Verify aggressive vacuum actually advances things: <code>VACUUM (VERBOSE)</code> or the autovacuum log (<code>log_autovacuum_min_duration</code>) prints <code>relfrozenxid</code> before&#x2F;after and newly frozen pages. Age rising while vacuum keeps running in the log &#x3D; a pinned horizon.</li>
+</ul>
+<p>To watch freezing happen hands-on (test environment): create a table, insert rows, run <code>VACUUM (FREEZE, VERBOSE)</code>, and <code>age(relfrozenxid)</code> should drop near 0; then use <code>pageinspect</code>‘s <code>heap_page_items</code> to check the tuple <code>t_infomask</code> for the frozen flag. Note <code>VACUUM FREEZE</code> is only for tests and deliberate one-off situations; in production let the threshold staircase work naturally — do not schedule a blanket FREEZE of the whole database, it freezes rows that are about to change and manufactures pointless WAL and I&#x2F;O.</p>
+<h2 id="7-Practical-checklist"><a href="#7-Practical-checklist" class="headerlink" title="7. Practical checklist"></a>7. Practical checklist</h2><ul>
+<li><input disabled="" type="checkbox"> Monitor <code>age(datfrozenxid)</code> and <code>mxid_age(datminmxid)</code> for all databases, including ones nobody connects to; alert on converted remaining days, not just absolute values.</li>
+<li><input disabled="" type="checkbox"> Confirm autovacuum is not disabled; know that anti-wraparound vacuum forces its way in even when autovacuum is off — if it triggers, you are already in debt, not being saved effort.</li>
+<li><input disabled="" type="checkbox"> When age exceeds <code>autovacuum_freeze_max_age</code> and won’t drop, check prepared transactions, long transactions, and replication slots first, autovacuum parameters second.</li>
+<li><input disabled="" type="checkbox"> Before raising <code>autovacuum_freeze_max_age</code> for large static tables to stretch the forced-vacuum interval, budget the <code>pg_xact</code> &#x2F; <code>pg_commit_ts</code> disk cost.</li>
+<li><input disabled="" type="checkbox"> Do not schedule whole-database <code>VACUUM FREEZE</code>; let the 50M&#x2F;150M&#x2F;200M staircase operate — PG18 eager freezing smooths the peaks.</li>
+<li><input disabled="" type="checkbox"> Wire log alerting to the <code>must be vacuumed within</code> warning string; seeing it means only 40 million transactions remain — that is an incident, not a reminder.</li>
+<li><input disabled="" type="checkbox"> Rehearse the rescue order: resolve prepared → end long transactions → drop slots → superuser database-wide VACUUM; no <code>VACUUM FULL</code>, no <code>VACUUM FREEZE</code>, no single-user mode.</li>
+<li><input disabled="" type="checkbox"> Make dropping the slot part of the CDC &#x2F; replication consumer decommissioning process (as in the replication slot post); a forgotten slot pins both WAL and the XID horizon.</li>
+<li><input disabled="" type="checkbox"> Systems with heavy shared row locks (<code>FOR SHARE</code>, foreign keys) additionally monitor multixact age, not just XID.</li>
+</ul>
+<h2 id="References"><a href="#References" class="headerlink" title="References"></a>References</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/routine-vacuuming.html">PostgreSQL documentation: Routine Vacuuming (24.1.5 Preventing Transaction ID Wraparound Failures)</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-vacuum.html">PostgreSQL documentation: Vacuuming settings (vacuum_freeze_min_age &#x2F; vacuum_failsafe_age, etc.)</a></li>
+</ul>
+<p><strong>Author</strong>: Daniel Shih<br /><strong>Permalink</strong>: <a href="https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/">https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/</a><br /><strong>License</strong>: Unless otherwise stated, all articles on this blog are licensed under <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a>. Please credit the source when reposting!</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">Related Posts</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-xid-wraparound-freeze-deep-dive/" rel="bookmark">PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看</a></div>
+        <div class="popular-posts-excerpt"><p>XID 只有 32 位元，比較是環形的：不 freeze，20 億個交易後舊資料會「變成未來」而消失。本文拆 freeze 機制、四個年齡門檻與 age() 監控判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-hotupdate-vacuum/" rel="bookmark">postgresql HOT (heap only tuple) update 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL HOT (Heap Only Tuple) update 機制，了解更新資料時如何在 Heap Table 建立新版本、舊版本如何透過 VACUUM 回收，以及 HOT update 如何減少索引維護開銷提升效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently-en/" rel="bookmark">PostgreSQL 19 REPACK: VACUUM FULL Without the Downtime — and What It Costs</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 REPACK (CONCURRENTLY) rewrites a bloated table while reads/writes continue, brief ACCESS EXCLUSIVE lock at swap. Limits vs pg_repack.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently/" rel="bookmark">PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 新增 REPACK (CONCURRENTLY)：大部分時間不擋讀寫、最後換檔短暫獨佔鎖即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。對照舊工具與限制。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-autovacuum/" rel="bookmark">Postgresql AutoVacuum 介紹</a></div>
+        <div class="popular-posts-excerpt"><p>深入介紹 PostgreSQL AutoVacuum 機制，解析 dead tuple 回收、MVCC 與 autovacuum worker 運作原理，了解為什麼 AutoVacuum 是 PostgreSQL 最重要的背景維護機制</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive-en/" rel="bookmark">PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It</a></div>
+        <div class="popular-posts-excerpt"><p>pg_wal keeps growing and max_wal_size seems ignored? An unconsumed replication slot is pinning restart_lsn. Three retention mechanisms, wal_status, and both safety valves.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive/" rel="bookmark">PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來</a></div>
+        <div class="popular-posts-excerpt"><p>pg_wal 一直長、max_wal_size 形同虛設，多半是沒人消費的 replication slot 釘住 restart_lsn。本文拆三個保留機制、wal_status 四狀態與兩個保險絲的取捨，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>Welcome to my other publishing channels</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>Topic hub: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Vacuum/" rel="tag"># Vacuum</a>
+              <a href="/tags/MVCC/" rel="tag"># MVCC</a>
+              <a href="/tags/XID/" rel="tag"># XID</a>
+              <a href="/tags/Autovacuum/" rel="tag"># Autovacuum</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-replication-slot-wal-retention-deep-dive-en/" rel="prev" title="PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It
+    </a></div>
+      <div class="post-nav-item">
+    <a href="/pgvector-toast-halfvec-hnsw-en/" rel="next" title="Why Is pgvector Slow? Beyond HNSW: TOAST, halfvec, and STORAGE PLAIN">
+      Why Is pgvector Slow? Beyond HNSW: TOAST, halfvec, and STORAGE PLAIN <i class="fa fa-chevron-right"></i>
+    </a></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          Table of Contents
+        </li>
+        <li class="sidebar-nav-overview">
+          Overview
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#Introduction-the-data-is-still-there-you-just-can%E2%80%99t-see-it"><span class="nav-number">1.</span> <span class="nav-text">Introduction: the data is still there, you just can’t see it</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#1-Why-32-bit-XIDs-are-compared-circularly"><span class="nav-number">2.</span> <span class="nav-text">1. Why 32-bit XIDs are compared circularly</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#2-What-freezing-actually-does-relfrozenxid-and-datfrozenxid"><span class="nav-number">3.</span> <span class="nav-text">2. What freezing actually does: relfrozenxid and datfrozenxid</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#3-The-four-age-thresholds-one-staircase-don%E2%80%99t-conflate-them"><span class="nav-number">4.</span> <span class="nav-text">3. The four age thresholds: one staircase, don’t conflate them</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#4-Who-blocks-freezing-three-horizon-pins"><span class="nav-number">5.</span> <span class="nav-text">4. Who blocks freezing: three horizon pins</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#5-The-end-of-the-staircase-warnings-write-stop-and-the-correct-rescue-order"><span class="nav-number">6.</span> <span class="nav-text">5. The end of the staircase: warnings, write stop, and the correct rescue order</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#6-Reproducible-verification-and-monitoring-queries"><span class="nav-number">7.</span> <span class="nav-text">6. Reproducible verification and monitoring queries</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#7-Practical-checklist"><span class="nav-number">8.</span> <span class="nav-text">7. Practical checklist</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#References"><span class="nav-number">9.</span> <span class="nav-text">References</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">147</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">81</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">170</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">851k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">12:54</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-xid-wraparound-freeze-deep-dive-en/";
+    this.page.identifier = "postgresql-xid-wraparound-freeze-deep-dive-en/";
+    this.page.title = "PostgreSQL XID Wraparound Deep Dive: Why VACUUM Must Freeze, and How to Read age(datfrozenxid)";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
