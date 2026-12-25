@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal&#x2F;pg_stat_checkpointer 的判讀，附可重現 SQL。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal&#x2F;pg_stat_checkpointer 的判讀，附可重現 SQL。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-checkpoint-full-page-writes-wal-amplification.png">
+<meta property="article:published_time" content="2026-12-25T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-25T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Checkpoint">
+<meta property="article:tag" content="Performance">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Tuning">
+<meta property="article:tag" content="WAL">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-checkpoint-full-page-writes-wal-amplification.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？ | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,checkpoint,full_page_writes,full page image,FPI,wal_fpi,pg_stat_wal,pg_stat_checkpointer,max_wal_size,checkpoint_timeout,checkpoint_completion_target,wal_compression,torn page,WAL amplification">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/"},"headline":"PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？","description":"Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal/pg_stat_checkpointer 的判讀，附可重現 SQL。","datePublished":"2026-12-25T01:16:00.000Z","dateModified":"2026-12-25T01:16:00.000Z","wordCount":3301,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,checkpoint,full_page_writes,full page image,FPI,wal_fpi,pg_stat_wal,pg_stat_checkpointer,max_wal_size,checkpoint_timeout,checkpoint_completion_target,wal_compression,torn page,WAL amplification","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-checkpoint-full-page-writes-wal-amplification.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"WAL","item":"https://isdaniel.github.io/categories/PostgreSQL/WAL/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？","item":"https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">171</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">81</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">149</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-25 09:16:00" datetime="2026-12-25T09:16:00+08:00">2026-12-25</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/WAL/" rel="index"><span>WAL</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-checkpoint-full-page-writes-wal-amplification/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-checkpoint-full-page-writes-wal-amplification/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>6.8k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>6 分鐘</span>
+            </span>
+            <div class="post-description">Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal/pg_stat_checkpointer 的判讀，附可重現 SQL。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-checkpoint-full-page-writes-wal-amplification.png">
+        </div>
+        <h2 id="前言：UPDATE-一列，WAL-漲了幾十倍"><a href="#前言：UPDATE-一列，WAL-漲了幾十倍" class="headerlink" title="前言：UPDATE 一列，WAL 漲了幾十倍"></a>前言：UPDATE 一列，WAL 漲了幾十倍</h2><p>你盯著監控看 WAL 產生速率，發現一個規律：每隔幾分鐘就有一波尖峰，尖峰過後又回到平穩。同一支 UPDATE，尖峰期間產生的 WAL 是平穩期的幾十倍，資料量卻沒變。更奇怪的是，尖峰的節奏跟 <code>checkpoint_timeout</code>（預設 5 分鐘）幾乎完全對齊。</p>
+<p>這不是 bug，是 PostgreSQL 為了 crash recovery 付的保險費：<strong>checkpoint 之後，每個 page 第一次被修改時，WAL 裡要附上整個 page 的影像（full page image，FPI）</strong>。改一列的邏輯變更可能只有幾十 bytes，但第一筆碰到那一頁的 WAL record 要帶 8KB。理解這件事，你才能正確判讀 WAL 量、調 checkpoint 參數，也才知道為什麼「把 <code>full_page_writes</code> 關掉」幾乎永遠是錯的答案。</p>
+<p>WAL 的基本模型見 <a href="/postgresql-wal-introduce/">postgresql WAL (Write-Ahead Logging) 機制</a>，WAL segment 何時能回收、被誰釘住見 <a href="/postgresql-replication-slot-wal-retention-deep-dive/">PostgreSQL Replication Slot 深度解析</a>，整體排查方法見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>；更多同主題文章在 <a href="/topics/postgresql-wal-replication-cdc/">PostgreSQL WAL, Logical Replication and CDC</a> 與 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>。</p>
+<p>先講結論，後面再證明：</p>
+<ul>
+<li>FPI 防的是 <strong>torn page</strong>：8KB page 不是原子寫入，斷電可能只寫一半。沒有整頁影像，WAL 的增量 record 無法套用到一個半新半舊的 page 上，資料就救不回來。</li>
+<li>WAL 量主要由「<strong>每個 checkpoint 區間內碰到多少個不同的 page</strong>」決定，而不是改了多少列。隨機更新打散在全表時，幾乎每一筆 UPDATE 都在付 8KB。</li>
+<li>調 checkpoint 本質是三方取捨：checkpoint 越稀疏，FPI 越少、寫入越平滑，但 crash recovery 要重播的 WAL 越多、磁碟上保留的 WAL 也越多。沒有免費的午餐，只有量測後的選擇。</li>
+</ul>
+<h2 id="一、Checkpoint-到底做了什麼"><a href="#一、Checkpoint-到底做了什麼" class="headerlink" title="一、Checkpoint 到底做了什麼"></a>一、Checkpoint 到底做了什麼</h2><p>Checkpoint 是 checkpointer 程序執行的一次「落盤」動作，核心步驟是：把 shared buffers 裡所有 dirty page 寫回各自的 data file、對檔案做 fsync 確保真的到達儲存裝置、然後在 WAL 裡寫一筆 checkpoint record，標出新的 <strong>redo point</strong>。</p>
+<p>Redo point 的意義是 recovery 的起點：它之前的資料變更都已經反映在 data file 裡，crash 後只需要從 redo point 開始重播 WAL。所以 checkpoint 同時決定三件事：</p>
+<ol>
+<li><strong>Recovery 時間上限</strong>：redo point 之後的 WAL 越多，crash 後重播越久。</li>
+<li><strong>WAL 回收邊界</strong>：redo point 之前的 WAL segment 在沒有 archiving 需求、沒有 replication slot 釘住的前提下可以被回收或刪除（slot 釘住的情況見 replication slot 文）。</li>
+<li><strong>FPI 的重置點</strong>：下一個區間裡，每頁的第一次修改又要重新附整頁影像——這是本文的主角。</li>
+</ol>
+<p>觸發 checkpoint 的條件主要有兩個，誰先到誰觸發：</p>
+<table>
+<thead>
+<tr>
+<th>參數</th>
+<th>預設</th>
+<th>意義</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>checkpoint_timeout</code></td>
+<td>5min</td>
+<td>距上次 checkpoint 的最大時間間隔（timed checkpoint）</td>
+</tr>
+<tr>
+<td><code>max_wal_size</code></td>
+<td>1GB</td>
+<td>自上次 checkpoint 以來 WAL 接近此量就觸發（requested checkpoint），是 soft limit</td>
+</tr>
+</tbody></table>
+<p>另外還有手動 <code>CHECKPOINT</code> 指令、正常關機、base backup 等也會觸發。預設值是為「小機器也能跑」設計的，不是為你的生產負載設計的——寫入量大的系統用預設值，幾乎必然是被 <code>max_wal_size</code> 一直催著跑 requested checkpoint。</p>
+<p>寫入的節奏由 <code>checkpoint_completion_target</code>（預設 0.9，PostgreSQL 14 起）控制：checkpointer 把 dirty page 的寫出攤在預估 checkpoint 區間的 90% 時間裡，避免一次把 I&#x2F;O 打滿。但注意它攤的是「寫 data file」的 I&#x2F;O，攤不了 FPI 造成的 WAL 寫入——那是前景交易自己付的。</p>
+<h2 id="二、Torn-page：為什麼增量-WAL-不夠"><a href="#二、Torn-page：為什麼增量-WAL-不夠" class="headerlink" title="二、Torn page：為什麼增量 WAL 不夠"></a>二、Torn page：為什麼增量 WAL 不夠</h2><p>PostgreSQL 的 page 是 8KB（編譯時決定，絕大多數安裝都是 8KB），但底層儲存的原子寫入單位通常小得多，常見是 512 bytes 或 4KB sector。OS 把一個 8KB page 寫下去，實際上是多次 sector 寫入。如果在寫到一半時斷電或 OS crash，磁碟上的 page 就會是「前半新、後半舊」的 torn page。</p>
+<p>問題在於 WAL record 記錄的是增量：「把 offset X 的 tuple 改成這樣」。增量重播的前提是 page 的基底是完好的某個版本；torn page 既不是舊版也不是新版，增量套上去只會得到垃圾，而且可能連 page header 的 checksum 都對不上。</p>
+<p>FPI 的解法很直接：<strong>每個 page 在 checkpoint 後第一次被修改時，先把修改前的整頁影像寫進 WAL</strong>。Recovery 時先用影像把 page 還原成已知完好的版本，再套用後續增量。之後同一頁的修改就只需要增量，直到下一個 checkpoint 重新重置——因為 checkpoint 已保證那一頁的新版本落盤，torn 的風險窗口重新打開，才需要再保一次險。</p>
+<p>機制上，判斷「這頁需不需要 FPI」看的是 page header 裡的 LSN（<code>pd_lsn</code>，最後一次修改這頁的 WAL 位置）與目前 checkpoint 的 redo point 的比較：page 的 LSN 還在 redo point 之前，代表這是 checkpoint 後第一次碰它，就要附影像。這也解釋了為什麼 FPI 是「每頁每區間最多一次」，而不是「每筆交易一次」。</p>
+<h2 id="三、WAL-放大的形狀：碰到的頁數，不是改的列數"><a href="#三、WAL-放大的形狀：碰到的頁數，不是改的列數" class="headerlink" title="三、WAL 放大的形狀：碰到的頁數，不是改的列數"></a>三、WAL 放大的形狀：碰到的頁數，不是改的列數</h2><p>把上面的規則推到工作負載形狀，結論很不直覺：</p>
+<ul>
+<li><strong>熱點更新</strong>（反覆改同一批 page）：FPI 只付一次，之後全是增量，WAL 量接近邏輯變更量。這是最便宜的形狀。</li>
+<li><strong>隨機更新打散全表</strong>：每個 checkpoint 區間內，幾乎每筆 UPDATE 都碰到一頁「本區間還沒被改過」的 page，幾乎每筆都付 8KB。算術例子：區間內隨機更新 10,000 個不同 page，光 FPI 就是約 80MB WAL，而邏輯變更本身可能只有幾 MB——這是算術推導，不是實測，但量級就是這麼來的。</li>
+<li><strong>Append-only 寫入</strong>：新資料集中在少數新 page，FPI 占比低；但要注意 index page 同樣適用 FPI 規則，B-tree 隨機插入時 index 側的 FPI 可能比 heap 側還多。</li>
+</ul>
+<p>所以「WAL 為什麼這麼大」的正確第一問不是「改了多少資料」，而是「<strong>checkpoint 多久一次、區間內碰到多少不同 page</strong>」。量測工具是 <code>pg_stat_wal</code> 的 <code>wal_fpi</code>（FPI 總數）與 <code>wal_bytes</code>（WAL 總量）：兩者做差分，就能算出 FPI 占 WAL 的比例。比例高，槓桿在 checkpoint 間距與 <code>wal_compression</code>；比例低，WAL 大就是真的變更量大，調 checkpoint 沒用。</p>
+<p><code>wal_compression</code>（預設 <code>off</code>，可選 <code>pglz</code>，視編譯支援還有 <code>lz4</code>、<code>zstd</code>）只壓縮 FPI，不壓增量 record。Page 影像通常有大量零與重複內容，壓縮率往往不錯，代價是前景交易的 CPU。它壓的是 WAL 量與後續的 archiving &#x2F; replication 傳輸量，不減少 data file 的寫入。</p>
+<h2 id="四、一個容易被忽略的放大源：hint-bits-與-checksums"><a href="#四、一個容易被忽略的放大源：hint-bits-與-checksums" class="headerlink" title="四、一個容易被忽略的放大源：hint bits 與 checksums"></a>四、一個容易被忽略的放大源：hint bits 與 checksums</h2><p>還有一種「沒寫資料卻產生 WAL」的情況。讀取 tuple 時，PostgreSQL 會把「插入它的交易已 commit」這類結論寫回 tuple header 的 hint bits，免得每次都查 commit log。Hint bit 是非關鍵修改，傳統上不寫 WAL。</p>
+<p>但有兩個開關會改變這件事：</p>
+<ul>
+<li><code>wal_log_hints = on</code>：hint bit 修改也要在 checkpoint 後第一次碰頁時附 FPI。這是 <code>pg_rewind</code> 的前提之一（或用 data checksums 替代）。</li>
+<li><strong>Data checksums 開啟時，hint bit 更新一律 WAL-logged</strong>，<code>wal_log_hints</code> 設定被忽略——因為改了 page 就改了 checksum，torn page 時需要影像才能修復。</li>
+</ul>
+<p>關鍵的版本變化：<strong>PostgreSQL 18 起，<code>initdb</code> 預設啟用 data checksums</strong>（可用 <code>--no-data-checksums</code> 關閉；<code>pg_upgrade</code> 上來的 cluster 保留原設定）。也就是說，全新 PG18 cluster 上，一次 bulk load 之後的第一次全表掃描，可能因為逐頁設定 hint bits 而產生大量 FPI——「SELECT 寫了幾百 MB WAL」就是這麼來的。處置不是關 checksums，而是預期它：bulk load 後主動跑一次掃描或 <code>VACUUM</code> 把 hint bits 一次設好，讓成本發生在你選的時間。</p>
+<h2 id="五、可重現的驗證方法"><a href="#五、可重現的驗證方法" class="headerlink" title="五、可重現的驗證方法"></a>五、可重現的驗證方法</h2><p>在測試環境（不要在生產上隨意 <code>CHECKPOINT</code>，它需要 superuser 且會造成 I&#x2F;O 尖峰）可以這樣驗證 FPI 行為。<code>EXPLAIN (ANALYZE, WAL)</code>（PostgreSQL 13+）會直接報告該語句產生的 WAL records、FPI 數與 bytes：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE TABLE</span> fpi_demo (id <span class="type">int</span> <span class="keyword">PRIMARY KEY</span>, payload text);</span><br><span class="line"><span class="keyword">INSERT INTO</span> fpi_demo <span class="keyword">SELECT</span> g, repeat(<span class="string">&#x27;x&#x27;</span>, <span class="number">100</span>) <span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">100000</span>) g;</span><br><span class="line"></span><br><span class="line">CHECKPOINT;  <span class="comment">-- 重置 FPI 窗口（superuser）</span></span><br><span class="line"></span><br><span class="line"><span class="comment">-- 第一次更新：每碰一頁付一次 FPI，fpi 應明顯大於 0</span></span><br><span class="line">EXPLAIN (ANALYZE, WAL) <span class="keyword">UPDATE</span> fpi_demo <span class="keyword">SET</span> payload <span class="operator">=</span> repeat(<span class="string">&#x27;y&#x27;</span>, <span class="number">100</span>) <span class="keyword">WHERE</span> id <span class="operator">%</span> <span class="number">100</span> <span class="operator">=</span> <span class="number">0</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 立刻再跑同樣形狀的更新：頁面本區間已付過 FPI，fpi 應接近 0、bytes 大幅下降</span></span><br><span class="line">EXPLAIN (ANALYZE, WAL) <span class="keyword">UPDATE</span> fpi_demo <span class="keyword">SET</span> payload <span class="operator">=</span> repeat(<span class="string">&#x27;z&#x27;</span>, <span class="number">100</span>) <span class="keyword">WHERE</span> id <span class="operator">%</span> <span class="number">100</span> <span class="operator">=</span> <span class="number">0</span>;</span><br></pre></td></tr></table></figure>
+
+<p>預期方向（非實測數字）：第一次的 <code>WAL: records=... fpi=... bytes=...</code> 中 fpi 與碰到的 page 數同量級，第二次 fpi 接近 0、bytes 只剩增量。實際數字依 page 填充與 index 而定，留給讀者在自己的環境量。</p>
+<p>生產環境的判讀用累計計數器做差分，不要看絕對值：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- PostgreSQL 17+：checkpointer 專屬 view</span></span><br><span class="line"><span class="keyword">SELECT</span> num_timed, num_requested, buffers_written,</span><br><span class="line">       round((write_time <span class="operator">/</span> <span class="number">1000</span>)::<span class="type">numeric</span>, <span class="number">1</span>) <span class="keyword">AS</span> write_seconds,</span><br><span class="line">       round((sync_time <span class="operator">/</span> <span class="number">1000</span>)::<span class="type">numeric</span>, <span class="number">1</span>) <span class="keyword">AS</span> sync_seconds</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_checkpointer;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- FPI 占比：兩次取樣做差分後計算</span></span><br><span class="line"><span class="keyword">SELECT</span> wal_records, wal_fpi, wal_bytes <span class="keyword">FROM</span> pg_stat_wal;</span><br></pre></td></tr></table></figure>
+
+<p>判讀要點：</p>
+<ul>
+<li><code>num_requested</code> 持續遠多於 <code>num_timed</code>：checkpoint 被 <code>max_wal_size</code> 催著跑，間距太短，FPI 被反覆重置。先考慮放大 <code>max_wal_size</code>，而不是縮短 <code>checkpoint_timeout</code>。</li>
+<li><code>sync_time</code> 占 checkpoint 時間比例高：瓶頸在 fsync &#x2F; 儲存延遲，不是寫入量；放大間距只能減少次數，治不了單次同步慢。</li>
+<li>PostgreSQL 16 以前沒有 <code>pg_stat_checkpointer</code>，對應欄位在 <code>pg_stat_bgwriter</code>：<code>checkpoints_timed</code>、<code>checkpoints_req</code>、<code>checkpoint_write_time</code>、<code>checkpoint_sync_time</code>、<code>buffers_checkpoint</code>。升級 PG17 後監控查詢要跟著改，欄位是被搬走而不是改名保留。</li>
+<li><code>log_checkpoints</code>（PostgreSQL 15+ 預設開啟）會在 log 裡留下每次 checkpoint 的寫入量與耗時；<code>checkpoint_warning</code>（預設 30s）則在 checkpoint 間隔異常短時警告，log 裡出現它就是 <code>max_wal_size</code> 太小的直接證據。</li>
+</ul>
+<h2 id="六、調校的取捨：三個旋鈕，一條邊界"><a href="#六、調校的取捨：三個旋鈕，一條邊界" class="headerlink" title="六、調校的取捨：三個旋鈕，一條邊界"></a>六、調校的取捨：三個旋鈕，一條邊界</h2><p><strong>放大 <code>max_wal_size</code> &#x2F; <code>checkpoint_timeout</code></strong>：checkpoint 變稀疏，FPI 總量下降、寫入更平滑。代價是 crash recovery 要重播更多 WAL（redo point 更舊）、磁碟上要保留更多 WAL segment。Recovery 時間有沒有 SLA，先回答這個再決定能放多大。<code>min_wal_size</code>（預設 80MB）則控制回收時保留多少 segment 預先配置重用，避免尖峰時反覆建立新檔案，一般跟著 <code>max_wal_size</code> 同步放大即可。</p>
+<p><strong><code>wal_compression</code></strong>：不改 checkpoint 節奏，直接縮小 FPI。CPU 有餘裕、WAL 要 archiving 或跨機房 replication 時通常值得開 <code>lz4</code>（若編譯支援）；CPU 已是瓶頸時先量測再決定。</p>
+<p><strong>不要關 <code>full_page_writes</code></strong>：關掉確實立刻省 WAL，但 torn page 一旦發生就是不可修復的損毀，而且 <code>pg_rewind</code> 也要求它開啟。只有在儲存層能保證 8KB 原子寫入（例如特定檔案系統與硬體組合，且你能證明）時才有討論空間；一般雲端 block storage 不在此列。這是邊界，不是旋鈕。</p>
+<p>最後提醒互動關係：checkpoint 決定 WAL 能回收到哪，但 replication slot、<code>wal_keep_size</code>、archiving 失敗都能把回收邊界往後釘——<code>max_wal_size</code> 調再大，slot 不消費，<code>pg_wal</code> 照樣漲。兩個問題要分開量：FPI 占比看 <code>pg_stat_wal</code>，保留邊界看 <code>pg_replication_slots</code>。</p>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> WAL 量異常先算 FPI 占比（<code>pg_stat_wal</code> 兩次取樣差分：<code>wal_fpi</code> 增量 × 8KB 對 <code>wal_bytes</code> 增量），再決定調 checkpoint 還是查變更量。</li>
+<li><input disabled="" type="checkbox"> <code>num_requested</code> &gt;&gt; <code>num_timed</code>（PG17+ <code>pg_stat_checkpointer</code>，PG16- 看 <code>pg_stat_bgwriter</code>）代表 <code>max_wal_size</code> 太小；log 出現 <code>checkpoint_warning</code> 是同一件事的證據。</li>
+<li><input disabled="" type="checkbox"> 放大 checkpoint 間距前，先定 crash recovery 時間預算與 <code>pg_wal</code> 磁碟預算；兩者都沒有上限時才談「越大越好」。</li>
+<li><input disabled="" type="checkbox"> 隨機更新型負載評估 WAL 成本時，用「區間內不同 page 數 × 8KB」估 FPI，不要用邏輯變更量估。</li>
+<li><input disabled="" type="checkbox"> CPU 有餘裕且 WAL 要封存&#x2F;複寫時，評估 <code>wal_compression = lz4</code>（確認編譯支援）；它只壓 FPI。</li>
+<li><input disabled="" type="checkbox"> 全新 PG18 cluster 預設 data checksums 開啟：bulk load 後主動 <code>VACUUM</code> 或掃描一次，把 hint bit 的 FPI 成本放在可控時段，不要讓第一次正式查詢付。</li>
+<li><input disabled="" type="checkbox"> <code>sync_time</code> 占比高時查儲存 fsync 延遲，不要只靠放大間距掩蓋。</li>
+<li><input disabled="" type="checkbox"> 不要關 <code>full_page_writes</code>；除非儲存保證原子寫入且有證據，否則它是用資料完整性換 WAL 量。</li>
+<li><input disabled="" type="checkbox"> <code>pg_wal</code> 漲的時候分開查：FPI 產生速率（本文）與回收邊界被釘（replication slot &#x2F; archiving）是兩個不同的問題。</li>
+</ul>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-wal.html">PostgreSQL 文件：WAL 設定（full_page_writes、wal_compression、wal_log_hints）</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/monitoring-stats.html">PostgreSQL 文件：pg_stat_checkpointer</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/app-pgrewind.html">PostgreSQL 文件：pg_rewind（wal_log_hints &#x2F; data checksums 前提）</a></li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/">https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-wal-introduce/" rel="bookmark">postgresql WAL (Write-Ahead Logging) 機制</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL WAL (Write-Ahead Logging) 機制，包含 LSN 寫入流程、synchronous_commit 設定、Dirty Block flush 順序，以及如何確保資料庫崩潰後的 roll-forward recovery</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/map-theory/" rel="bookmark">資料庫查詢核心概念-地圖理論</a></div>
+        <div class="popular-posts-excerpt"><p>深入理解資料庫查詢優化器運作原理：用地圖理論解析 PostgreSQL 執行計畫生成機制，從 Parser、Planner 到 Executor，掌握統計資訊與成本估算，優化 SQL 查詢效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-walstream-rust-postgresql-wal-streaming/" rel="bookmark">pg-walstream: High-Performance PostgreSQL WAL Streaming in Rust</a></div>
+        <div class="popular-posts-excerpt"><p>A high-performance Rust library for parsing and streaming PostgreSQL WAL messages via logical replication — with load testing results showing 200K+ events/sec.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-cost-factor-tuning/" rel="bookmark">postgresql 執行計畫重要因子 (成本因子調教)</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL 成本因子調教，了解 query optimizer 如何透過 seq_page_cost、random_page_cost 等參數選擇最佳執行計畫，搭配 Linux systemtap 實測分析效能差異</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-page-deepknow/" rel="bookmark">postgresql Page 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL Page 結構與儲存機制，比較 PostgreSQL 與 SQL Server 的 Page 差異，包含 Page Header、Item Pointer、Tuple 格式等底層儲存細節</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive-en/" rel="bookmark">PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It</a></div>
+        <div class="popular-posts-excerpt"><p>pg_wal keeps growing and max_wal_size seems ignored? An unconsumed replication slot is pinning restart_lsn. Three retention mechanisms, wal_status, and both safety valves.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive/" rel="bookmark">PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來</a></div>
+        <div class="popular-posts-excerpt"><p>pg_wal 一直長、max_wal_size 形同虛設，多半是沒人消費的 replication slot 釘住 restart_lsn。本文拆三個保留機制、wal_status 四狀態與兩個保險絲的取捨，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-wal-replication-cdc/">PostgreSQL WAL、邏輯複寫與 CDC</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance/" rel="tag"># Performance</a>
+              <a href="/tags/Tuning/" rel="tag"># Tuning</a>
+              <a href="/tags/WAL/" rel="tag"># WAL</a>
+              <a href="/tags/Checkpoint/" rel="tag"># Checkpoint</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-visibility-map-index-only-scan-heap-fetches/" rel="prev" title="PostgreSQL Index Only Scan 為什麼還在讀 Heap？Visibility Map 與 Heap Fetches 深度解析">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Index Only Scan 為什麼還在讀 Heap？Visibility Map 與 Heap Fetches 深度解析
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9AUPDATE-%E4%B8%80%E5%88%97%EF%BC%8CWAL-%E6%BC%B2%E4%BA%86%E5%B9%BE%E5%8D%81%E5%80%8D"><span class="nav-number">1.</span> <span class="nav-text">前言：UPDATE 一列，WAL 漲了幾十倍</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81Checkpoint-%E5%88%B0%E5%BA%95%E5%81%9A%E4%BA%86%E4%BB%80%E9%BA%BC"><span class="nav-number">2.</span> <span class="nav-text">一、Checkpoint 到底做了什麼</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81Torn-page%EF%BC%9A%E7%82%BA%E4%BB%80%E9%BA%BC%E5%A2%9E%E9%87%8F-WAL-%E4%B8%8D%E5%A4%A0"><span class="nav-number">3.</span> <span class="nav-text">二、Torn page：為什麼增量 WAL 不夠</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81WAL-%E6%94%BE%E5%A4%A7%E7%9A%84%E5%BD%A2%E7%8B%80%EF%BC%9A%E7%A2%B0%E5%88%B0%E7%9A%84%E9%A0%81%E6%95%B8%EF%BC%8C%E4%B8%8D%E6%98%AF%E6%94%B9%E7%9A%84%E5%88%97%E6%95%B8"><span class="nav-number">4.</span> <span class="nav-text">三、WAL 放大的形狀：碰到的頁數，不是改的列數</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81%E4%B8%80%E5%80%8B%E5%AE%B9%E6%98%93%E8%A2%AB%E5%BF%BD%E7%95%A5%E7%9A%84%E6%94%BE%E5%A4%A7%E6%BA%90%EF%BC%9Ahint-bits-%E8%88%87-checksums"><span class="nav-number">5.</span> <span class="nav-text">四、一個容易被忽略的放大源：hint bits 與 checksums</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E7%9A%84%E9%A9%97%E8%AD%89%E6%96%B9%E6%B3%95"><span class="nav-number">6.</span> <span class="nav-text">五、可重現的驗證方法</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E8%AA%BF%E6%A0%A1%E7%9A%84%E5%8F%96%E6%8D%A8%EF%BC%9A%E4%B8%89%E5%80%8B%E6%97%8B%E9%88%95%EF%BC%8C%E4%B8%80%E6%A2%9D%E9%82%8A%E7%95%8C"><span class="nav-number">7.</span> <span class="nav-text">六、調校的取捨：三個旋鈕，一條邊界</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">149</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">81</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">171</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">866k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">13:08</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-checkpoint-full-page-writes-wal-amplification/";
+    this.page.identifier = "postgresql-checkpoint-full-page-writes-wal-amplification/";
+    this.page.title = "PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
