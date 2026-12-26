@@ -1,0 +1,787 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache&#x2F;pg_stat_io 判讀，附可重現 SQL。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache&#x2F;pg_stat_io 判讀，附可重現 SQL。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-shared-buffers-clock-sweep-deep-dive.png">
+<meta property="article:published_time" content="2026-12-26T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-26T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Internals">
+<meta property="article:tag" content="Performance">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Tuning">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-shared-buffers-clock-sweep-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？ | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,shared_buffers,clock sweep,usage_count,pg_buffercache,pg_stat_io,evictions,reuses,buffer cache,ring buffer,BAS_BULKREAD,effective_cache_size,bgwriter">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/"},"headline":"PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？","description":"shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache/pg_stat_io 判讀，附可重現 SQL。","datePublished":"2026-12-26T01:16:00.000Z","dateModified":"2026-12-26T01:16:00.000Z","wordCount":3392,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,shared_buffers,clock sweep,usage_count,pg_buffercache,pg_stat_io,evictions,reuses,buffer cache,ring buffer,BAS_BULKREAD,effective_cache_size,bgwriter","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-shared-buffers-clock-sweep-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Performance","item":"https://isdaniel.github.io/categories/PostgreSQL/Performance/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？","item":"https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="Toggle navigation bar">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>Home</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>About</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>Tags<span class="badge">172</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>Categories<span class="badge">82</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>Archives<span class="badge">150</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>Search
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="Searching..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-26 09:16:00" datetime="2026-12-26T09:16:00+08:00">2026-12-26</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Performance/" rel="index"><span>Performance</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-shared-buffers-clock-sweep-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-shared-buffers-clock-sweep-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>7.8k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>7 分鐘</span>
+            </span>
+            <div class="post-description">shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache/pg_stat_io 判讀，附可重現 SQL。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-shared-buffers-clock-sweep-deep-dive.png">
+        </div>
+        <h2 id="前言：快取命中率-99-，查詢還是慢"><a href="#前言：快取命中率-99-，查詢還是慢" class="headerlink" title="前言：快取命中率 99%，查詢還是慢"></a>前言：快取命中率 99%，查詢還是慢</h2><p>調 PostgreSQL 記憶體時，最常聽到的兩句話是「<code>shared_buffers</code> 設 RAM 的 25%」和「cache hit ratio 要 99% 以上」。這兩句都沒錯，但都不足以解釋你實際遇到的症狀：</p>
+<ul>
+<li>hit ratio 明明 99%，尖峰時延遲還是抖，<code>EXPLAIN (ANALYZE, BUFFERS)</code> 裡出現 <code>written</code>。</li>
+<li>一支報表全表掃描跑完之後，OLTP 查詢集體變慢一陣子，像是熱資料被洗掉了。</li>
+<li>把 <code>shared_buffers</code> 從 25% 加到 60% RAM，不但沒變快，checkpoint 期間還更抖。</li>
+</ul>
+<p>這三個症狀的答案都在 buffer manager 的淘汰機制裡：<strong>PostgreSQL 不用 LRU，而是用 clock sweep 加上每個 buffer 一個 0–5 的 <code>usage_count</code></strong>。誰被踢出、踢出時要不要付寫入成本、大掃描為什麼（通常）洗不掉熱資料，都由這套機制決定。理解它，你才知道該量什麼、調什麼，以及什麼時候調大 <code>shared_buffers</code> 根本沒用。</p>
+<p>dirty page 何時落盤、checkpoint 如何攤平寫入，見 <a href="/postgresql-checkpoint-full-page-writes-wal-amplification/">PostgreSQL Checkpoint 與 Full Page Writes</a>；page 內部結構見 <a href="/postgresql-page-deepknow/">postgresql Page 深入淺出</a>；成本參數如何影響 planner 見 <a href="/postgresql-cost-factor-tuning/">PostgreSQL 成本因子調校</a>；整體排查流程見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>。更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>。</p>
+<p>先講結論，後面再證明：</p>
+<ul>
+<li><code>usage_count</code> 上限只有 5，所以「熱」是相對概念：一頁被連續存取到上限，也只比一頁剛被碰過的冷頁多活幾圈 clock sweep。工作集（working set）大於 <code>shared_buffers</code> 時，再熱的頁也會被輪流踢出，這是 thrashing，不是參數沒調好。</li>
+<li>淘汰一個 <strong>dirty</strong> buffer 不是免費的：挑中它的 backend 必須先把頁寫出去（還要先確保對應 WAL 已落盤），才能讀自己的頁。<code>EXPLAIN</code> 裡的 <code>written</code> 就是這筆帳記在查詢頭上。</li>
+<li>大型 seq scan、VACUUM、COPY 不走主淘汰路徑，而是用一小圈 <strong>ring buffer</strong> 自我回收，所以它們（通常）洗不掉熱資料；洗得掉的情況也有明確條件，後面會拆。</li>
+</ul>
+<h2 id="一、BufferDesc：每個-8KB-槽位旁邊的小卡片"><a href="#一、BufferDesc：每個-8KB-槽位旁邊的小卡片" class="headerlink" title="一、BufferDesc：每個 8KB 槽位旁邊的小卡片"></a>一、BufferDesc：每個 8KB 槽位旁邊的小卡片</h2><p><code>shared_buffers</code> 是 server 啟動時在 shared memory 裡切好的一塊固定陣列，預設 128MB，只能在啟動時設定（改了要 restart，reload 無效）。陣列的每個槽位放一個 page（通常 8KB），旁邊有一張描述卡 <code>BufferDesc</code>，關鍵欄位有三個：</p>
+<table>
+<thead>
+<tr>
+<th>欄位</th>
+<th>意義</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>tag</td>
+<td>這個槽位現在裝的是哪個 block（relation、fork、block number），用 hash table 查 tag → buffer id</td>
+</tr>
+<tr>
+<td>pin count（refcount）</td>
+<td>現在有幾個 backend 正在用這一頁；大於 0 時絕不能淘汰</td>
+</tr>
+<tr>
+<td><code>usage_count</code></td>
+<td>clock-sweep 存取計數，範圍 0–5（<code>BM_MAX_USAGE_COUNT</code>），存取時加一（到頂為止），sweep 經過時減一</td>
+</tr>
+</tbody></table>
+<p>另外還有 dirty、valid、I&#x2F;O in progress 等 state flags。Backend 要讀一頁時，先用 tag 查 hash table：命中就 pin 住、<code>usage_count</code> 加一、直接用；沒命中就要找一個 victim 槽位，把舊頁趕出去、讀新頁進來。找 victim 的演算法就是 clock sweep，實作在 <code>src/backend/storage/buffer/freelist.c</code> 的 <code>StrategyGetBuffer()</code>。</p>
+<p>注意 pin 與 <code>usage_count</code> 是兩件事：pin 是「現在不能動」，<code>usage_count</code> 是「最近有多熱」。一頁可以沒人 pin、但 <code>usage_count = 5</code>（剛被熱用完），也可以被 pin 住但 <code>usage_count = 0</code>（冷頁被一支長查詢握著）。淘汰只看這兩者，完全不看這頁屬於哪張表、是不是 index——buffer manager 對內容是盲的。</p>
+<h2 id="二、Clock-sweep：一根指針、逐圈扣分"><a href="#二、Clock-sweep：一根指針、逐圈扣分" class="headerlink" title="二、Clock sweep：一根指針、逐圈扣分"></a>二、Clock sweep：一根指針、逐圈扣分</h2><p>Clock sweep 維護一根全域指針（<code>nextVictimBuffer</code>），在 buffer 陣列上循環前進。每次需要 victim 時，指針從上次停下的位置繼續走，逐個檢查：</p>
+<ol>
+<li>被 pin 住（refcount &gt; 0）→ 跳過。</li>
+<li><code>usage_count &gt; 0</code> → 減一，跳過，給它「再活一圈」的機會。</li>
+<li>未被 pin 且 <code>usage_count = 0</code> → 就是它，拿來裝新頁。</li>
+</ol>
+<p>這是經典 clock &#x2F; second-chance 演算法的變體，近似 LRU 但便宜得多：不需要維護全域排序，存取時只需要把計數加一。代價是精度粗糙——<code>usage_count</code> 只有 0–5 六個等級，一頁昨天被存取一萬次和一頁剛被存取五次，在計數上完全相同。而且計數只在「有人需要 victim、指針掃過」時才扣，所以一頁能活多久，取決於<strong>其他查詢製造了多少次淘汰壓力</strong>，而不是時間本身。系統閒置時，冷頁可以躺在快取裡很久；尖峰時，指針轉得飛快，<code>usage_count = 5</code> 的熱頁如果幾秒內沒被再碰，也會被扣到 0 並踢出。</p>
+<p>這直接推導出 thrashing 的形狀：當常駐工作集略大於 <code>shared_buffers</code>，每一輪存取都會把上一輪的頁踢出去，hit ratio 崩塌，而且所有 backend 都在幫忙淘汰、寫 dirty 頁。解法不是把 <code>shared_buffers</code> 再加一點點硬撐，而是承認工作集放不下：縮小工作集（index、partition、冷熱分離）、接受 OS page cache 承接（下一節），或真的加 RAM。加到超過工作集就停——多出來的部分沒有邊際效益。</p>
+<h2 id="三、Dirty-victim：淘汰為什麼會記在查詢頭上"><a href="#三、Dirty-victim：淘汰為什麼會記在查詢頭上" class="headerlink" title="三、Dirty victim：淘汰為什麼會記在查詢頭上"></a>三、Dirty victim：淘汰為什麼會記在查詢頭上</h2><p>Victim 如果是 clean 的，趕走它零成本，槽位直接重用。如果是 dirty 的——被改過、還沒寫回 data file——挑中它的 backend 必須先把這一頁寫出去，而且寫 data page 之前要先確保描述這次修改的 WAL 已經落盤（WAL-before-data 規則，頁面 header 的 LSN 決定要 flush 到哪）。這段等待就記在這個倒楣查詢的延遲裡，<code>EXPLAIN (ANALYZE, BUFFERS)</code> 會把它算進 <code>written</code>（這個查詢親自寫出的 buffer 數）。</p>
+<p>PostgreSQL 有兩個背景程序在避免這件事：</p>
+<ul>
+<li><strong>bgwriter</strong>：週期性地看 clock 指針前方，把「即將被淘汰、又是 dirty」的頁提前寫出，讓前景 backend 拿到的是 clean victim。</li>
+<li><strong>checkpointer</strong>：checkpoint 時把所有 dirty 頁寫出並 fsync，節奏由 <code>checkpoint_completion_target</code> 攤平（細節見 checkpoint 文）。</li>
+</ul>
+<p>所以尖峰延遲抖動的一個常見成因是：寫入量大到 bgwriter 跟不上、checkpoint 又太稀疏，前景查詢頻繁撞上 dirty victim。判讀工具是 <code>pg_stat_io</code>（PostgreSQL 16+）的 <code>evictions</code> 與各 backend type 的 <code>writes</code>，以及 <code>pg_stat_bgwriter</code> &#x2F; <code>pg_stat_checkpointer</code> 裡「誰寫了多少 buffer」的分工——如果 client backend 親自寫的比例持續偏高，槓桿在 checkpoint 間距與 bgwriter 設定，而不是再加 <code>shared_buffers</code>（加了只會讓 dirty 頁累積更多、checkpoint 一次寫更多）。</p>
+<h2 id="四、Ring-buffer：大掃描為什麼洗不掉熱資料（以及何時會）"><a href="#四、Ring-buffer：大掃描為什麼洗不掉熱資料（以及何時會）" class="headerlink" title="四、Ring buffer：大掃描為什麼洗不掉熱資料（以及何時會）"></a>四、Ring buffer：大掃描為什麼洗不掉熱資料（以及何時會）</h2><p>一支掃 100GB 的 seq scan，如果走主淘汰路徑，每讀一頁就踢一頁熱資料，掃完之後快取裡全是再也不會用的報表頁。PostgreSQL 用 Buffer Access Strategy（BAS）避免這件事：特定操作拿到一小圈專屬的 ring buffer，在圈內自我回收，不去動主快取的熱頁：</p>
+<table>
+<thead>
+<tr>
+<th>策略</th>
+<th>典型用途</th>
+<th>ring 大小</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>BAS_BULKREAD</code></td>
+<td>大型 seq scan（估計大小超過 <code>shared_buffers</code> 的 1&#x2F;4 時啟用）</td>
+<td>傳統 256KB，PG18 的 AIO 路徑會放大</td>
+</tr>
+<tr>
+<td><code>BAS_BULKWRITE</code></td>
+<td>COPY、CREATE TABLE AS 等大量寫入</td>
+<td>16MB</td>
+</tr>
+<tr>
+<td><code>BAS_VACUUM</code></td>
+<td>VACUUM &#x2F; ANALYZE</td>
+<td>由 <code>vacuum_buffer_usage_limit</code> 控制（PG16 預設 256KB，PG17 起預設 2MB；設 0 表示不限制）</td>
+</tr>
+</tbody></table>
+<p>在 <code>pg_stat_io</code> 裡，這三種操作分別記在 <code>bulkread</code>、<code>bulkwrite</code>、<code>vacuum</code> context；<code>reuses</code> 欄位數的是 ring 內 buffer 被回收重用的次數——<code>reuses</code> 高是 ring 在正常工作，不是異常。相對地，<code>normal</code> context 的 <code>evictions</code> 持續偏高，才是主快取壓力過大的訊號。</p>
+<p>但 ring 有兩個失效邊界，值得知道：</p>
+<ol>
+<li><strong>門檻以下的中型掃描不啟用 ring。</strong> 估計大小不超過 <code>shared_buffers</code> 1&#x2F;4 的 seq scan 走主路徑；如果你的 <code>shared_buffers</code> 很大、報表表「剛好」在門檻以下，它照樣洗快取。<code>shared_buffers</code> 調大反而可能讓更多掃描落入這個區間。</li>
+<li><strong>掃描同時大量改頁時 ring 會退化。</strong> 如果 ring 裡的頁被改成 dirty 且需要 WAL flush 才能重用，buffer manager 會把該 buffer 從 ring 剔除、改去主快取拿新的——bulk UPDATE&#x2F;DELETE 掃描就是這種形狀，ring 形同虛設。PG18 預設開啟 data checksums 後，hint bit 更新也會讓「純讀取」掃描把頁弄 dirty，同樣可能觸發這個退化（hint bits 與 checksums 的機制見 checkpoint 文第四節）。</li>
+</ol>
+<h2 id="五、雙層快取與-effective-cache-size-的真實身分"><a href="#五、雙層快取與-effective-cache-size-的真實身分" class="headerlink" title="五、雙層快取與 effective_cache_size 的真實身分"></a>五、雙層快取與 effective_cache_size 的真實身分</h2><p>PostgreSQL 讀檔走 OS，所以一頁可以同時存在兩份：一份在 <code>shared_buffers</code>，一份在 OS page cache。這種 double buffering 是刻意的取捨——PostgreSQL 不想自己管理全部 RAM，OS cache 承接的部分雖然要多一次 copy、且淘汰策略不受 PostgreSQL 控制，但讓 <code>shared_buffers</code> 不需要涵蓋全部工作集。這就是官方文件建議 <code>shared_buffers</code> 以 RAM 的 25% 為起點、且「超過 40% 通常不會比更小的值更好」的原因：多給 PostgreSQL 的每一 GB，都是從 OS cache 搶來的，而被踢出 <code>shared_buffers</code> 的頁往往還在 OS cache 裡，<code>read</code> 不等於真的讀磁碟。</p>
+<p>順帶釐清一個常見誤會：<code>effective_cache_size</code> <strong>不配置任何記憶體</strong>，它只是告訴 planner「<code>shared_buffers</code> 加 OS cache 大約能裝多少」，影響 index scan 與 seq scan 的成本估計。把它調大不會讓快取變大，只會讓 planner 更相信「頁應該在快取裡」。<code>shared_buffers</code> 改了要 restart，<code>effective_cache_size</code> 隨時可改——這個差別本身就說明了兩者的身分。</p>
+<p>Hit ratio 也要這樣讀：<code>pg_stat_database</code> 的 <code>blks_read</code> 只表示「不在 <code>shared_buffers</code> 裡」，不表示讀了實體磁碟。99% 的 hit ratio 配上 OS cache 全命中，實際磁碟 I&#x2F;O 可能接近零；反過來 99% 也可能掩蓋那 1% 全是尖峰時的 dirty victim 寫入。Hit ratio 是起點，不是結論。</p>
+<h2 id="六、可重現驗證：看-usage-count-分布與-evictions"><a href="#六、可重現驗證：看-usage-count-分布與-evictions" class="headerlink" title="六、可重現驗證：看 usage_count 分布與 evictions"></a>六、可重現驗證：看 usage_count 分布與 evictions</h2><p>以下 SQL 在 PostgreSQL 16+ 可跑（<code>pg_buffercache</code> 需安裝 extension；<code>pg_buffercache_summary()</code> 與 <code>pg_buffercache_usage_counts()</code> 為 PG16+）。數字請在你的環境實測，本文不預填 benchmark 結果（TBD）。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE</span> EXTENSION IF <span class="keyword">NOT</span> <span class="keyword">EXISTS</span> pg_buffercache;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 快取整體形狀：用了多少、dirty 多少、平均 usage_count</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> pg_buffercache_summary();</span><br><span class="line"></span><br><span class="line"><span class="comment">-- usage_count 分布：大量 buffer 擠在 0，代表淘汰壓力高、頁活不久</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> pg_buffercache_usage_counts() <span class="keyword">ORDER</span> <span class="keyword">BY</span> usage_count;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 誰佔據快取（只看當前 database 的 heap fork）</span></span><br><span class="line"><span class="keyword">SELECT</span> c.relname, <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">AS</span> buffers,</span><br><span class="line">       <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FILTER</span> (<span class="keyword">WHERE</span> b.isdirty) <span class="keyword">AS</span> dirty_buffers,</span><br><span class="line">       round(<span class="built_in">avg</span>(b.usagecount), <span class="number">2</span>) <span class="keyword">AS</span> avg_usagecount</span><br><span class="line"><span class="keyword">FROM</span> pg_buffercache b</span><br><span class="line"><span class="keyword">JOIN</span> pg_class c <span class="keyword">ON</span> b.relfilenode <span class="operator">=</span> pg_relation_filenode(c.oid)</span><br><span class="line"><span class="keyword">WHERE</span> b.reldatabase <span class="operator">=</span> (<span class="keyword">SELECT</span> oid <span class="keyword">FROM</span> pg_database <span class="keyword">WHERE</span> datname <span class="operator">=</span> current_database())</span><br><span class="line">  <span class="keyword">AND</span> b.relforknumber <span class="operator">=</span> <span class="number">0</span></span><br><span class="line"><span class="keyword">GROUP</span> <span class="keyword">BY</span> c.relname</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> buffers <span class="keyword">DESC</span></span><br><span class="line">LIMIT <span class="number">20</span>;</span><br></pre></td></tr></table></figure>
+
+<p>注意 <code>pg_buffercache</code> view 不拿 buffer manager 的鎖，結果是「每個 buffer 自洽、但整體不是同一瞬間」的快照，適合看形狀、不適合做精確對帳；而且它每個 buffer 一列，<code>shared_buffers</code> 很大時查詢本身有成本，不要在尖峰時高頻率跑。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- pg_stat_io：normal 的 evictions vs ring 的 reuses（累計值，要做差分）</span></span><br><span class="line"><span class="keyword">SELECT</span> backend_type, object, context, <span class="keyword">reads</span>, writes, hits, evictions, reuses</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_io</span><br><span class="line"><span class="keyword">WHERE</span> <span class="keyword">reads</span> <span class="operator">&gt;</span> <span class="number">0</span> <span class="keyword">OR</span> writes <span class="operator">&gt;</span> <span class="number">0</span> <span class="keyword">OR</span> hits <span class="operator">&gt;</span> <span class="number">0</span> <span class="keyword">OR</span> evictions <span class="operator">&gt;</span> <span class="number">0</span> <span class="keyword">OR</span> reuses <span class="operator">&gt;</span> <span class="number">0</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> backend_type, object, context;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- hit ratio 差分（不要看自 reset 以來的累計值）</span></span><br><span class="line"><span class="keyword">SELECT</span> datname,</span><br><span class="line">       round(<span class="number">100.0</span> <span class="operator">*</span> blks_hit <span class="operator">/</span> <span class="built_in">nullif</span>(blks_hit <span class="operator">+</span> blks_read, <span class="number">0</span>), <span class="number">2</span>) <span class="keyword">AS</span> hit_pct_cumulative</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_database</span><br><span class="line"><span class="keyword">WHERE</span> datname <span class="operator">=</span> current_database();</span><br></pre></td></tr></table></figure>
+
+<p>驗證 ring 行為的最小實驗（請在測試 cluster 做，不要在生產環境跑 <code>CHECKPOINT</code> 或灌資料）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 建一張明顯大於 shared_buffers/4 的表（依你的設定調整列數）</span></span><br><span class="line"><span class="keyword">CREATE TABLE</span> ring_demo <span class="keyword">AS</span></span><br><span class="line"><span class="keyword">SELECT</span> g <span class="keyword">AS</span> id, md5(g::text) <span class="keyword">AS</span> payload</span><br><span class="line"><span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">2000000</span>) <span class="keyword">AS</span> g;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 掃描前後各看一次 pg_stat_io 的 bulkread 列，reuses 應大幅增加</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">sum</span>(<span class="keyword">reads</span>) <span class="keyword">AS</span> bulkread_reads, <span class="built_in">sum</span>(reuses) <span class="keyword">AS</span> bulkread_reuses,</span><br><span class="line">       <span class="built_in">sum</span>(evictions) <span class="keyword">AS</span> bulkread_evictions</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_io <span class="keyword">WHERE</span> context <span class="operator">=</span> <span class="string">&#x27;bulkread&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> ring_demo;  <span class="comment">-- 強制 seq scan 讀完整表</span></span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">sum</span>(<span class="keyword">reads</span>) <span class="keyword">AS</span> bulkread_reads, <span class="built_in">sum</span>(reuses) <span class="keyword">AS</span> bulkread_reuses,</span><br><span class="line">       <span class="built_in">sum</span>(evictions) <span class="keyword">AS</span> bulkread_evictions</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_io <span class="keyword">WHERE</span> context <span class="operator">=</span> <span class="string">&#x27;bulkread&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p>預期形狀：<code>reads</code> 與 <code>reuses</code> 同步大漲，<code>evictions</code> 只小幅增加（ring 建立時從主快取借走的那幾十個 buffer）。如果 <code>evictions</code> 跟著 <code>reads</code> 一起漲，代表 ring 沒有生效或已退化——先檢查表大小是否真的超過 <code>shared_buffers</code> 的 1&#x2F;4，再檢查掃描是否同時在改頁（hint bits &#x2F; checksums）。</p>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> 先量工作集再談比例：用 <code>pg_buffercache</code> 看常駐的是誰、<code>usage_count</code> 分布長什麼樣，而不是直接套 25%。</li>
+<li><input disabled="" type="checkbox"> <code>shared_buffers</code> 以 RAM 25% 為起點；超過 40% 前先證明 OS cache 沒有被餓死，並同步檢視 <code>max_wal_size</code>（官方文件提醒：<code>shared_buffers</code> 加大通常需要對應加大 <code>max_wal_size</code> 來攤平寫入）。</li>
+<li><input disabled="" type="checkbox"> 延遲抖動先看 <code>EXPLAIN (ANALYZE, BUFFERS)</code> 的 <code>written</code> 與 <code>pg_stat_io</code> 的 <code>normal</code> context <code>evictions</code> 差分，確認是不是 dirty victim 記在查詢頭上，再決定調 checkpoint &#x2F; bgwriter 還是加記憶體。</li>
+<li><input disabled="" type="checkbox"> 報表掃描洗快取時，先確認它有沒有走 ring：表大小 vs <code>shared_buffers</code>&#x2F;4、<code>pg_stat_io</code> 的 <code>bulkread</code> <code>reuses</code> 是否有在漲。</li>
+<li><input disabled="" type="checkbox"> VACUUM 洗快取時檢查 <code>vacuum_buffer_usage_limit</code> 是否被設成 0（不限制）；需要加速單次 VACUUM 用 <code>VACUUM (BUFFER_USAGE_LIMIT &#39;...&#39;)</code> 局部放大，不要全域放開。</li>
+<li><input disabled="" type="checkbox"> <code>effective_cache_size</code> 只影響 planner 估計，設定值應反映 <code>shared_buffers</code> + OS cache 的總量，不要把它當第二個快取來調。</li>
+<li><input disabled="" type="checkbox"> 所有累計統計（hit ratio、<code>pg_stat_io</code>）都做時間窗差分再判讀，自 reset 以來的累計值會掩蓋現在的問題。</li>
+</ul>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/16/runtime-config-resource.html">PostgreSQL 文件：Resource Consumption（shared_buffers &#x2F; vacuum_buffer_usage_limit）</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/pgbuffercache.html">PostgreSQL 文件：pg_buffercache</a></li>
+<li>原始碼：<code>src/backend/storage/buffer/freelist.c</code>（clock sweep 與 ring 策略）、<code>src/backend/storage/buffer/README</code>（buffer manager 設計說明）</li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/">https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-checkpoint-full-page-writes-wal-amplification/" rel="bookmark">PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？</a></div>
+        <div class="popular-posts-excerpt"><p>Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal/pg_stat_checkpointer 的判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/map-theory/" rel="bookmark">資料庫查詢核心概念-地圖理論</a></div>
+        <div class="popular-posts-excerpt"><p>深入理解資料庫查詢優化器運作原理：用地圖理論解析 PostgreSQL 執行計畫生成機制，從 Parser、Planner 到 Executor，掌握統計資訊與成本估算，優化 SQL 查詢效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-cost-factor-tuning/" rel="bookmark">postgresql 執行計畫重要因子 (成本因子調教)</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL 成本因子調教，了解 query optimizer 如何透過 seq_page_cost、random_page_cost 等參數選擇最佳執行計畫，搭配 Linux systemtap 實測分析效能差異</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-page-deepknow/" rel="bookmark">postgresql Page 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL Page 結構與儲存機制，比較 PostgreSQL 與 SQL Server 的 Page 差異，包含 Page Header、Item Pointer、Tuple 格式等底層儲存細節</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-wal-introduce/" rel="bookmark">postgresql WAL (Write-Ahead Logging) 機制</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL WAL (Write-Ahead Logging) 機制，包含 LSN 寫入流程、synchronous_commit 設定、Dirty Block flush 順序，以及如何確保資料庫崩潰後的 roll-forward recovery</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
+        <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-migrator-online-postgresql-migration/" rel="bookmark">pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</a></div>
+        <div class="popular-posts-excerpt"><p>pg_dbmigrator is a Rust CLI for PostgreSQL migration: offline dump/restore and near-zero-downtime online mode via logical replication. Hands-on guide.</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance/" rel="tag"># Performance</a>
+              <a href="/tags/Tuning/" rel="tag"># Tuning</a>
+              <a href="/tags/Internals/" rel="tag"># Internals</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-checkpoint-full-page-writes-wal-amplification/" rel="prev" title="PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E5%BF%AB%E5%8F%96%E5%91%BD%E4%B8%AD%E7%8E%87-99-%EF%BC%8C%E6%9F%A5%E8%A9%A2%E9%82%84%E6%98%AF%E6%85%A2"><span class="nav-number">1.</span> <span class="nav-text">前言：快取命中率 99%，查詢還是慢</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81BufferDesc%EF%BC%9A%E6%AF%8F%E5%80%8B-8KB-%E6%A7%BD%E4%BD%8D%E6%97%81%E9%82%8A%E7%9A%84%E5%B0%8F%E5%8D%A1%E7%89%87"><span class="nav-number">2.</span> <span class="nav-text">一、BufferDesc：每個 8KB 槽位旁邊的小卡片</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81Clock-sweep%EF%BC%9A%E4%B8%80%E6%A0%B9%E6%8C%87%E9%87%9D%E3%80%81%E9%80%90%E5%9C%88%E6%89%A3%E5%88%86"><span class="nav-number">3.</span> <span class="nav-text">二、Clock sweep：一根指針、逐圈扣分</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81Dirty-victim%EF%BC%9A%E6%B7%98%E6%B1%B0%E7%82%BA%E4%BB%80%E9%BA%BC%E6%9C%83%E8%A8%98%E5%9C%A8%E6%9F%A5%E8%A9%A2%E9%A0%AD%E4%B8%8A"><span class="nav-number">4.</span> <span class="nav-text">三、Dirty victim：淘汰為什麼會記在查詢頭上</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81Ring-buffer%EF%BC%9A%E5%A4%A7%E6%8E%83%E6%8F%8F%E7%82%BA%E4%BB%80%E9%BA%BC%E6%B4%97%E4%B8%8D%E6%8E%89%E7%86%B1%E8%B3%87%E6%96%99%EF%BC%88%E4%BB%A5%E5%8F%8A%E4%BD%95%E6%99%82%E6%9C%83%EF%BC%89"><span class="nav-number">5.</span> <span class="nav-text">四、Ring buffer：大掃描為什麼洗不掉熱資料（以及何時會）</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E9%9B%99%E5%B1%A4%E5%BF%AB%E5%8F%96%E8%88%87-effective-cache-size-%E7%9A%84%E7%9C%9F%E5%AF%A6%E8%BA%AB%E5%88%86"><span class="nav-number">6.</span> <span class="nav-text">五、雙層快取與 effective_cache_size 的真實身分</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E9%A9%97%E8%AD%89%EF%BC%9A%E7%9C%8B-usage-count-%E5%88%86%E5%B8%83%E8%88%87-evictions"><span class="nav-number">7.</span> <span class="nav-text">六、可重現驗證：看 usage_count 分布與 evictions</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">150</span>
+          <span class="site-state-item-name">posts</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">82</span>
+        <span class="site-state-item-name">categories</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">172</span>
+        <span class="site-state-item-name">tags</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="Symbols count total">877k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="Reading time total">13:17</span>
+</div>
+  <div class="powered-by">Powered by <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">Theme – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-shared-buffers-clock-sweep-deep-dive/";
+    this.page.identifier = "postgresql-shared-buffers-clock-sweep-deep-dive/";
+    this.page.title = "PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
