@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="Snapshot 不是資料副本，而是 xmin&#x2F;xmax&#x2F;xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="Snapshot 不是資料副本，而是 xmin&#x2F;xmax&#x2F;xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-snapshot-xmin-horizon-deep-dive.png">
+<meta property="article:published_time" content="2026-12-27T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-27T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Internals">
+<meta property="article:tag" content="MVCC">
+<meta property="article:tag" content="Performance">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Vacuum">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-snapshot-xmin-horizon-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？ | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,snapshot,xmin horizon,backend_xmin,backend_xid,ProcArray,GetSnapshotData,pg_current_snapshot,idle in transaction,MVCC,VACUUM,dead tuple">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/"},"headline":"PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？","description":"Snapshot 不是資料副本，而是 xmin/xmax/xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。","datePublished":"2026-12-27T01:16:00.000Z","dateModified":"2026-12-27T01:16:00.000Z","wordCount":3206,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,snapshot,xmin horizon,backend_xmin,backend_xid,ProcArray,GetSnapshotData,pg_current_snapshot,idle in transaction,MVCC,VACUUM,dead tuple","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-snapshot-xmin-horizon-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Internals","item":"https://isdaniel.github.io/categories/PostgreSQL/Internals/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？","item":"https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">172</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">83</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">151</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-27 09:16:00" datetime="2026-12-27T09:16:00+08:00">2026-12-27</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Internals/" rel="index"><span>Internals</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-snapshot-xmin-horizon-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-snapshot-xmin-horizon-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>7.8k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>7 分鐘</span>
+            </span>
+            <div class="post-description">Snapshot 不是資料副本，而是 xmin/xmax/xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-snapshot-xmin-horizon-deep-dive.png">
+        </div>
+        <h2 id="前言：什麼都沒做，卻讓整庫膨脹"><a href="#前言：什麼都沒做，卻讓整庫膨脹" class="headerlink" title="前言：什麼都沒做，卻讓整庫膨脹"></a>前言：什麼都沒做，卻讓整庫膨脹</h2><p>PostgreSQL 事故裡有一類很反直覺：autovacuum 明明有跑、參數也沒調錯，表卻持續膨脹，<code>n_dead_tup</code> 只增不減，index only scan 的 Heap Fetches 也降不下來。最後查到元兇，往往是一個開了幾小時、什麼查詢都沒在跑的 session——<code>state = &#39;idle in transaction&#39;</code>。</p>
+<p>它沒鎖任何熱門列、沒吃 CPU、甚至沒寫過資料。為什麼它能擋住全庫的清理？答案是 <strong>xmin horizon</strong>：每個 backend 都公開宣告「我最舊可能還需要看到哪個 XID」，而 VACUUM 只能回收比全庫最舊宣告還舊的 dead tuple。一個舊 snapshot，等於替整個 cluster 按下了清理的暫停鍵。</p>
+<p>XID 本身的環形比較與 freeze 見 <a href="/postgresql-xid-wraparound-freeze-deep-dive/">PostgreSQL XID Wraparound 深度解析</a>；horizon 擋住 Visibility Map 設定 bit 的後果見 <a href="/postgresql-visibility-map-index-only-scan-heap-fetches/">Visibility Map 與 Heap Fetches 深度解析</a>；另一類會釘住 horizon 的 replication slot 見 <a href="/postgresql-replication-slot-wal-retention-deep-dive/">PostgreSQL Replication Slot 深度解析</a>；整體排查流程見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>。更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>。</p>
+<p>先講結論，後面再證明：</p>
+<ul>
+<li>Snapshot 不是資料副本，也不是時間戳。它是三個數字：<code>xmin</code>、<code>xmax</code>、<code>xip</code> 列表——「拍攝瞬間，哪些交易已結束、哪些還在跑」的名單。可見性判斷就是拿 tuple header 的 <code>xmin</code>&#x2F;<code>xmax</code> 對這份名單查表。</li>
+<li>Horizon 是全 cluster 一個數字，不是 per-table、per-database。它取所有 backend 的 <code>backend_xmin</code>、prepared transaction、replication slot 的 <code>xmin</code>&#x2F;<code>catalog_xmin</code>、hot standby feedback 的最小值。任何一處釘住，全部表一起陪葬。</li>
+<li><code>BEGIN</code> 本身不釘 horizon；<strong>第一句真正取 snapshot 的語句</strong>才釘。Read Committed 每句換新 snapshot，Repeatable Read 整個交易共用第一句的 snapshot——所以同樣 idle，後者的釘子只會越來越舊，前者至少在下一句查詢時會更新。</li>
+</ul>
+<h2 id="一、Snapshot-三元組：xmin-xmax-xip"><a href="#一、Snapshot-三元組：xmin-xmax-xip" class="headerlink" title="一、Snapshot 三元組：xmin &#x2F; xmax &#x2F; xip"></a>一、Snapshot 三元組：xmin &#x2F; xmax &#x2F; xip</h2><p>每個 MVCC snapshot（<code>SnapshotData</code>，定義在 <code>src/include/utils/snapshot.h</code>）核心欄位有三個：</p>
+<table>
+<thead>
+<tr>
+<th>欄位</th>
+<th>意義</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>xmin</code></td>
+<td>拍攝瞬間仍在跑的最舊 XID；小於它的 XID 全部已結束（commit 或 abort，有定論）</td>
+</tr>
+<tr>
+<td><code>xmax</code></td>
+<td>拍攝瞬間下一個尚未分配的 XID；大於等於它的交易在 snapshot 眼中「還沒開始」</td>
+</tr>
+<tr>
+<td><code>xip[]</code></td>
+<td>落在 <code>[xmin, xmax)</code> 區間內、拍攝瞬間正在跑的 XID 列表</td>
+</tr>
+</tbody></table>
+<p>注意這裡的 <code>xmin</code>&#x2F;<code>xmax</code> 與 tuple header 裡同名的欄位是兩回事：tuple 的 <code>xmin</code> 是「誰插入了我」、 <code>xmax</code> 是「誰刪除了我」；snapshot 的 <code>xmin</code>&#x2F;<code>xmax</code> 是「這一刻的世界邊界」。名字撞在一起，是 PostgreSQL 內核閱讀的第一道門檻。</p>
+<p>可見性規則因此是純機械查表（實作在 <code>src/backend/access/heap/heapam_visibility.c</code>）：一個 tuple 版本可見，當且僅當插入它的交易在 snapshot 眼中已 commit（<code>xmin &lt; snapshot.xmin</code>，或落在區間內但不在 <code>xip</code> 裡、且 <code>pg_xact</code> 記錄為 committed），而且刪除它的交易在 snapshot 眼中尚未 commit（<code>xmax</code> 為 0、已 abort、或還在跑／尚未開始）。Hint bits 只是把查 <code>pg_xact</code> 的結果快取回 tuple header，避免每次重查，不改變規則本身。</p>
+<p>你可以直接把自己的 snapshot 印出來（PostgreSQL 13+ 有 <code>pg_snapshot_*</code> 存取函數，回傳帶 epoch 的 <code>xid8</code>，避免 32 位元繞回後比較失真）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> pg_current_snapshot();</span><br><span class="line"><span class="comment">-- 格式 xmin:xmax:xip_list，例如（示意，非實測）:</span></span><br><span class="line"><span class="comment">--  812345:812360:812345,812352</span></span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> pg_snapshot_xmin(pg_current_snapshot()) <span class="keyword">AS</span> oldest_running,</span><br><span class="line">       pg_snapshot_xmax(pg_current_snapshot()) <span class="keyword">AS</span> next_unassigned,</span><br><span class="line">       pg_snapshot_xip(pg_current_snapshot())  <span class="keyword">AS</span> in_progress;</span><br></pre></td></tr></table></figure>
+
+<p>讀法：<code>812345</code> 以下的交易全部有定論；<code>812360</code> 以上尚未開始、寫什麼都看不到；中間的 <code>812345</code>、<code>812352</code> 拍攝時還在跑，它們的寫入對這個 snapshot 不存在——即使它們下一毫秒就 commit。Snapshot 是名單，不是即時狀態，這正是 MVCC「讀不擋寫、寫不擋讀」的代價與來源。</p>
+<h2 id="二、Snapshot-怎麼拍：ProcArray-掃描"><a href="#二、Snapshot-怎麼拍：ProcArray-掃描" class="headerlink" title="二、Snapshot 怎麼拍：ProcArray 掃描"></a>二、Snapshot 怎麼拍：ProcArray 掃描</h2><p>名單從哪來？Shared memory 裡有一張全域表 <strong>ProcArray</strong>（<code>src/backend/storage/ipc/procarray.c</code>）：每個 backend 一個 <code>PGPROC</code>&#x2F;<code>PGXACT</code> 槽位，登記自己的 <code>xid</code>（若已分配）、<code>xmin</code>（自己最舊 snapshot 的邊界）與 subtransaction 資訊。拍 snapshot 的 <code>GetSnapshotData()</code> 在 <code>ProcArrayLock</code> 共享模式下掃過所有槽位，收集正在跑的 XID、算出 <code>xmin</code>&#x2F;<code>xmax</code>&#x2F;<code>xip</code>，同時把自己的 <code>xmin</code> 寫回槽位公開宣告。</p>
+<p>兩個推論值得記住：</p>
+<ul>
+<li><strong>拍 snapshot 的成本隨連線數成長。</strong> 每句查詢都要掃 ProcArray；連線數上千時，這把 LWLock 與掃描本身會變成競爭點（效能 playbook 裡 <code>LWLock:ProcArray</code> 等待事件就是它）。這是 connection pooler 存在的內核層理由之一，不只是省記憶體。PostgreSQL 14 起對這條路徑做過可擴展性改進，但「snapshot 不是免費的」這個量級關係沒有消失。</li>
+<li><strong>Subtransaction 會讓名單變貴。</strong> <code>xip</code> 同時要帶 sub-XID；當進行中的 subtransaction 太多、snapshot 的 subxip 溢出時，可見性判斷要退回去查 <code>pg_subtrans</code>，每列多付一次查詢成本。大量使用 savepoint／巢狀交易的系統，慢的可能不是鎖，而是 snapshot 名單裝不下。</li>
+</ul>
+<p>另外，XID 是<strong>懶分配</strong>的：唯讀交易在真正需要之前只有 virtual XID（backend id + local transaction id），不消耗全域 XID。<code>pg_stat_activity</code> 因此有兩個容易混淆的欄位：</p>
+<table>
+<thead>
+<tr>
+<th>欄位</th>
+<th>意義</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>backend_xid</code></td>
+<td>這個 backend 目前頂層交易的 XID；唯讀且尚未分配時為 NULL</td>
+</tr>
+<tr>
+<td><code>backend_xmin</code></td>
+<td>這個 backend 的 xmin horizon：它最舊的 snapshot 還需要看到的下限</td>
+</tr>
+</tbody></table>
+<p>一個唯讀報表 session 可以 <code>backend_xid</code> 為 NULL、卻握著很舊的 <code>backend_xmin</code>——它沒寫過任何東西，但它「還想看舊世界」這件事本身就足以擋住清理。判讀時看的是後者。</p>
+<h2 id="三、Horizon：全庫一個數字，四類釘子"><a href="#三、Horizon：全庫一個數字，四類釘子" class="headerlink" title="三、Horizon：全庫一個數字，四類釘子"></a>三、Horizon：全庫一個數字，四類釘子</h2><p>VACUUM 判斷一個 dead tuple 能不能物理回收，問的不是「它死了多久」，而是「<strong>還有沒有任何 snapshot 可能需要看到它</strong>」。刪除它的交易 XID 若比 horizon 還新，就存在一個 snapshot 在刪除 commit 之前拍攝、理論上還能看到這個版本——回收它就是把還在讀的資料抽走。所以 horizon 是清理的硬邊界，<code>ComputeXidHorizons()</code> 每輪彙總四類來源取最小值：</p>
+<ol>
+<li><strong>所有 backend 的 <code>backend_xmin</code></strong>：長查詢、idle in transaction、Repeatable Read 報表交易。最常見的一類。</li>
+<li><strong>Prepared transaction</strong>（<code>pg_prepared_xacts</code>）：兩階段提交第一階段完成、等第二階段的孤兒交易。它沒有 session 可以殺，只能 <code>COMMIT PREPARED</code> &#x2F; <code>ROLLBACK PREPARED</code> 處置。</li>
+<li><strong>Replication slot 的 <code>xmin</code> &#x2F; <code>catalog_xmin</code></strong>：logical slot 為了能解碼舊 catalog 與 tuple，把 horizon 釘在它還沒消費到的位置（細節見 replication slot 文）。</li>
+<li><strong>Hot standby feedback</strong>：standby 把自己最舊的 snapshot 回報給 primary，primary 的 VACUUM 因此保留 standby 還在讀的版本；walsender 的 <code>backend_xmin</code> 在 <code>pg_stat_replication</code> 裡看。</li>
+</ol>
+<p>Horizon 被釘住的連鎖反應不止 dead tuple 回收不了：page pruning 同樣受它限制、Visibility Map 的 all-visible bit 設不起來（Heap Fetches 不降）、freeze 推進不了（<code>age(datfrozenxid)</code> 只漲不跌，往 wraparound 方向走）。三個看似無關的症狀，經常是同一個釘子。</p>
+<p>還有一個歷史註腳：PostgreSQL 曾有 <code>old_snapshot_threshold</code>，允許 VACUUM 回收太舊 snapshot 保護的 tuple、讓舊 snapshot 之後讀到該頁時報 <code>snapshot too old</code>。該機制已在 PostgreSQL 17 移除，不要再把它寫進調校方案——現在的答案只有「結束那個交易」或「一開始就別讓它活那麼久」。</p>
+<h2 id="四、隔離級別決定釘子怎麼老化"><a href="#四、隔離級別決定釘子怎麼老化" class="headerlink" title="四、隔離級別決定釘子怎麼老化"></a>四、隔離級別決定釘子怎麼老化</h2><p>Snapshot 何時拍、何時換，由隔離級別決定（官方文件 Transaction Isolation 章節）：</p>
+<ul>
+<li><strong>Read Committed</strong>（預設）：每句語句拍新 snapshot。交易 idle 時握著的是上一句的邊界；下一句查詢會換新 snapshot，<code>backend_xmin</code> 隨之更新。所以 RC 的 idle in transaction 釘子是「停在最後一句查詢的時刻」，會老，但只要它繼續跑查詢就會鬆動。</li>
+<li><strong>Repeatable Read &#x2F; Serializable</strong>：第一句非交易控制語句拍的 snapshot 用到交易結束。報表交易跑三小時，horizon 就被釘在三小時前——這是正確性要求，不是 bug：它承諾整份報表看到同一個世界。</li>
+</ul>
+<p>推論：<code>BEGIN;</code> 之後還沒跑任何語句的 session 不釘 horizon（還沒拍 snapshot、<code>backend_xmin</code> 為 NULL）；第一句 <code>SELECT</code> 一跑，釘子就落下了。連線池把交易開著等應用層慢慢組裝查詢，是最常見的釘子製造方式。</p>
+<h2 id="五、可重現實驗：雙-session-看釘子落下與鬆開"><a href="#五、可重現實驗：雙-session-看釘子落下與鬆開" class="headerlink" title="五、可重現實驗：雙 session 看釘子落下與鬆開"></a>五、可重現實驗：雙 session 看釘子落下與鬆開</h2><p>在測試 cluster 開兩個 session（不要在生產環境做 <code>VACUUM</code> 觀察以外的破壞性操作；本實驗只讀統計與建一張小表）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- Session A（觀察者）</span></span><br><span class="line"><span class="keyword">CREATE TABLE</span> horizon_demo (id <span class="type">int</span> <span class="keyword">PRIMARY KEY</span>, payload text);</span><br><span class="line"><span class="keyword">INSERT INTO</span> horizon_demo <span class="keyword">SELECT</span> g, md5(g::text) <span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">10000</span>) <span class="keyword">AS</span> g;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session B（釘子製造者）</span></span><br><span class="line"><span class="keyword">BEGIN</span> ISOLATION LEVEL REPEATABLE READ;</span><br><span class="line"><span class="keyword">SELECT</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">FROM</span> horizon_demo;   <span class="comment">-- 這一句拍下 snapshot，釘子落下</span></span><br><span class="line"><span class="comment">-- 之後什麼都不做，保持 idle in transaction</span></span><br></pre></td></tr></table></figure>
+
+<p>回到 Session A 製造 dead tuple 並觀察：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- Session A</span></span><br><span class="line"><span class="keyword">UPDATE</span> horizon_demo <span class="keyword">SET</span> payload <span class="operator">=</span> payload <span class="operator">||</span> <span class="string">&#x27;x&#x27;</span>;</span><br><span class="line"><span class="keyword">SELECT</span> pid, state, backend_xid, backend_xmin, age(backend_xmin) <span class="keyword">AS</span> xmin_age,</span><br><span class="line">       now() <span class="operator">-</span> xact_start <span class="keyword">AS</span> xact_age</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> backend_xmin <span class="keyword">IS</span> <span class="keyword">NOT NULL</span> <span class="keyword">AND</span> pid <span class="operator">&lt;&gt;</span> pg_backend_pid()</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> age(backend_xmin) <span class="keyword">DESC</span>;</span><br><span class="line"></span><br><span class="line">VACUUM (VERBOSE) horizon_demo;</span><br><span class="line"><span class="comment">-- 預期形狀：VERBOSE 輸出出現 &quot;removed ... row versions&quot; 偏低，</span></span><br><span class="line"><span class="comment">-- 且有 row versions &quot;not yet removable&quot; / dead but not removable 的描述，</span></span><br><span class="line"><span class="comment">-- 因為 B 的 snapshot 還可能看到 UPDATE 前的版本。</span></span><br></pre></td></tr></table></figure>
+
+<p>然後在 Session B 執行 <code>COMMIT;</code>（或 <code>ROLLBACK;</code>），回 Session A 再跑一次 <code>VACUUM (VERBOSE) horizon_demo;</code>：預期 <code>not yet removable</code> 歸零、dead tuple 被回收。兩次 VERBOSE 輸出的差，就是 horizon 釘子的直接證據。本文不附實測數字——<code>age(backend_xmin)</code> 的大小取決於你 cluster 的交易速率，請用自己的環境跑，形狀對了就成立。</p>
+<p>生產環境找釘子的判讀查詢，把四類來源一次攤開（需要 <code>pg_monitor</code> 權限才看得到別人的 session 細節）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> pid, datname, usename, application_name, state,</span><br><span class="line">       backend_xid, backend_xmin,</span><br><span class="line">       age(backend_xmin) <span class="keyword">AS</span> xmin_age,</span><br><span class="line">       now() <span class="operator">-</span> xact_start <span class="keyword">AS</span> xact_age,</span><br><span class="line">       <span class="keyword">left</span>(query, <span class="number">60</span>) <span class="keyword">AS</span> last_query</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> backend_xmin <span class="keyword">IS</span> <span class="keyword">NOT NULL</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> age(backend_xmin) <span class="keyword">DESC</span></span><br><span class="line">LIMIT <span class="number">10</span>;</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> transaction, gid, prepared, owner, database</span><br><span class="line"><span class="keyword">FROM</span> pg_prepared_xacts <span class="keyword">ORDER</span> <span class="keyword">BY</span> prepared;</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> slot_name, slot_type, active, xmin, catalog_xmin,</span><br><span class="line">       age(xmin) <span class="keyword">AS</span> xmin_age, age(catalog_xmin) <span class="keyword">AS</span> catalog_xmin_age</span><br><span class="line"><span class="keyword">FROM</span> pg_replication_slots</span><br><span class="line"><span class="keyword">WHERE</span> xmin <span class="keyword">IS</span> <span class="keyword">NOT NULL</span> <span class="keyword">OR</span> catalog_xmin <span class="keyword">IS</span> <span class="keyword">NOT NULL</span>;</span><br></pre></td></tr></table></figure>
+
+<p>判讀順序：先看 <code>age(backend_xmin)</code> 最大者是誰、<code>state</code> 是 <code>active</code>（真長查詢）還是 <code>idle in transaction</code>（忘了關的交易）；再看 prepared 與 slot 有沒有更舊的。<code>xact_age</code> 是牆鐘時間、<code>xmin_age</code> 是交易計數——膨脹速度由後者決定：同樣 idle 一小時，忙碌 cluster 的釘子代價遠高於閒置 cluster。</p>
+<h2 id="六、處置與預防：代價講清楚"><a href="#六、處置與預防：代價講清楚" class="headerlink" title="六、處置與預防：代價講清楚"></a>六、處置與預防：代價講清楚</h2><ul>
+<li><strong>結束交易是最直接的解法，但要分清是誰。</strong> idle in transaction 通常可以安全 rollback（它沒在做事）；正在跑的長報表要先確認業務窗口。<code>pg_terminate_backend(pid)</code> 是最後手段，連線池後面的 session 被殺，應用層要能重連。</li>
+<li><strong><code>idle_in_transaction_session_timeout</code></strong>（預設 0 &#x3D; 停用）給 idle 交易設上限，超時自動終止 session。它防的是「忘了關」，不防「真的在跑很久」；設定前先盤點合法的長交易（報表、ETL、邏輯複寫的初始同步），用 per-role &#x2F; per-database 設定分級，不要全域一刀切。PostgreSQL 17+ 另有 <code>transaction_timeout</code> 管整個交易時長，兩者管的是不同形狀的長。</li>
+<li><strong>報表與 OLTP 分家。</strong> 長 snapshot 本身合法，問題是它與高頻更新的表同住一個 cluster。把報表放到 replica 時注意 hot standby feedback 會把釘子傳回 primary——要嘛接受 primary 保留舊版本，要嘛關 feedback 讓 standby 查詢可能被 recovery 衝突取消，這是取捨不是設定錯誤。</li>
+<li><strong>不要用加大 autovacuum 參數對抗釘子。</strong> Horizon 沒鬆開之前，autovacuum 跑再勤也回收不了邊界內的 dead tuple，只會多燒 I&#x2F;O。先拔釘子，再談 <code>autovacuum_vacuum_scale_factor</code> 之類的節奏參數。</li>
+</ul>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> 表膨脹或 Heap Fetches 不降時，先查 horizon 四類釘子（<code>pg_stat_activity.backend_xmin</code>、<code>pg_prepared_xacts</code>、<code>pg_replication_slots</code>、standby feedback），再懷疑 autovacuum 參數。</li>
+<li><input disabled="" type="checkbox"> 判讀用 <code>age(backend_xmin)</code> 排序、不用只看 <code>xact_start</code>：代價由交易計數決定，不由牆鐘決定。</li>
+<li><input disabled="" type="checkbox"> 分清 <code>backend_xid</code> 與 <code>backend_xmin</code>：唯讀 session 沒有前者，照樣能用後者釘住全庫。</li>
+<li><input disabled="" type="checkbox"> Repeatable Read 報表交易預期會釘 horizon；上線前先估它跑多久、期間目標表產生多少 dead tuple。</li>
+<li><input disabled="" type="checkbox"> 設定 <code>idle_in_transaction_session_timeout</code> 前盤點合法長交易，按 role&#x2F;database 分級，不要全域一刀切。</li>
+<li><input disabled="" type="checkbox"> 不要再規劃 <code>old_snapshot_threshold</code>（PostgreSQL 17 已移除）；舊 snapshot 的處置只有結束交易或預防。</li>
+<li><input disabled="" type="checkbox"> 連線數上千且出現 <code>LWLock:ProcArray</code> 等待時，先上 pooler 降連線數，snapshot 掃描成本隨連線數成長。</li>
+</ul>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/transaction-iso.html">PostgreSQL 文件：Transaction Isolation</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/monitoring-stats.html">PostgreSQL 文件：Monitoring Database Activity（pg_stat_activity）</a></li>
+<li>原始碼：<code>src/backend/storage/ipc/procarray.c</code>（<code>GetSnapshotData()</code> &#x2F; <code>ComputeXidHorizons()</code>）、<code>src/include/utils/snapshot.h</code>（<code>SnapshotData</code>）、<code>src/backend/access/heap/heapam_visibility.c</code>（可見性判斷）</li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/">https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-hotupdate-vacuum/" rel="bookmark">postgresql HOT (heap only tuple) update 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL HOT (Heap Only Tuple) update 機制，了解更新資料時如何在 Heap Table 建立新版本、舊版本如何透過 VACUUM 回收，以及 HOT update 如何減少索引維護開銷提升效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-shared-buffers-clock-sweep-deep-dive/" rel="bookmark">PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？</a></div>
+        <div class="popular-posts-excerpt"><p>shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache/pg_stat_io 判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-visibility-map-index-only-scan-heap-fetches/" rel="bookmark">PostgreSQL Index Only Scan 為什麼還在讀 Heap？Visibility Map 與 Heap Fetches 深度解析</a></div>
+        <div class="popular-posts-excerpt"><p>Index Only Scan 不是保證不讀 heap：index entry 沒有 xmin/xmax，可見性要靠 visibility map 的 all-visible bit。本文拆 VM 兩種 bit、誰設定誰清除、planner 如何用 relallvisible 估成本，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-xid-wraparound-freeze-deep-dive-en/" rel="bookmark">PostgreSQL XID Wraparound Deep Dive: Why VACUUM Must Freeze, and How to Read age(datfrozenxid)</a></div>
+        <div class="popular-posts-excerpt"><p>XIDs are 32-bit and compared circularly: without freezing, old rows 'become future' after 2 billion transactions. Freeze mechanics, the four age thresholds, and age() monitoring, with reproducible SQL.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-xid-wraparound-freeze-deep-dive/" rel="bookmark">PostgreSQL XID Wraparound 深度解析：為什麼 VACUUM 要 freeze、age(datfrozenxid) 該怎麼看</a></div>
+        <div class="popular-posts-excerpt"><p>XID 只有 32 位元，比較是環形的：不 freeze，20 億個交易後舊資料會「變成未來」而消失。本文拆 freeze 機制、四個年齡門檻與 age() 監控判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently-en/" rel="bookmark">PostgreSQL 19 REPACK: VACUUM FULL Without the Downtime — and What It Costs</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 REPACK (CONCURRENTLY) rewrites a bloated table while reads/writes continue, brief ACCESS EXCLUSIVE lock at swap. Limits vs pg_repack.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently/" rel="bookmark">PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 新增 REPACK (CONCURRENTLY)：大部分時間不擋讀寫、最後換檔短暫獨佔鎖即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。對照舊工具與限制。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-autovacuum/" rel="bookmark">Postgresql AutoVacuum 介紹</a></div>
+        <div class="popular-posts-excerpt"><p>深入介紹 PostgreSQL AutoVacuum 機制，解析 dead tuple 回收、MVCC 與 autovacuum worker 運作原理，了解為什麼 AutoVacuum 是 PostgreSQL 最重要的背景維護機制</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance/" rel="tag"># Performance</a>
+              <a href="/tags/Vacuum/" rel="tag"># Vacuum</a>
+              <a href="/tags/MVCC/" rel="tag"># MVCC</a>
+              <a href="/tags/Internals/" rel="tag"># Internals</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-shared-buffers-clock-sweep-deep-dive/" rel="prev" title="PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E4%BB%80%E9%BA%BC%E9%83%BD%E6%B2%92%E5%81%9A%EF%BC%8C%E5%8D%BB%E8%AE%93%E6%95%B4%E5%BA%AB%E8%86%A8%E8%84%B9"><span class="nav-number">1.</span> <span class="nav-text">前言：什麼都沒做，卻讓整庫膨脹</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81Snapshot-%E4%B8%89%E5%85%83%E7%B5%84%EF%BC%9Axmin-xmax-xip"><span class="nav-number">2.</span> <span class="nav-text">一、Snapshot 三元組：xmin &#x2F; xmax &#x2F; xip</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81Snapshot-%E6%80%8E%E9%BA%BC%E6%8B%8D%EF%BC%9AProcArray-%E6%8E%83%E6%8F%8F"><span class="nav-number">3.</span> <span class="nav-text">二、Snapshot 怎麼拍：ProcArray 掃描</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81Horizon%EF%BC%9A%E5%85%A8%E5%BA%AB%E4%B8%80%E5%80%8B%E6%95%B8%E5%AD%97%EF%BC%8C%E5%9B%9B%E9%A1%9E%E9%87%98%E5%AD%90"><span class="nav-number">4.</span> <span class="nav-text">三、Horizon：全庫一個數字，四類釘子</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81%E9%9A%94%E9%9B%A2%E7%B4%9A%E5%88%A5%E6%B1%BA%E5%AE%9A%E9%87%98%E5%AD%90%E6%80%8E%E9%BA%BC%E8%80%81%E5%8C%96"><span class="nav-number">5.</span> <span class="nav-text">四、隔離級別決定釘子怎麼老化</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E5%AF%A6%E9%A9%97%EF%BC%9A%E9%9B%99-session-%E7%9C%8B%E9%87%98%E5%AD%90%E8%90%BD%E4%B8%8B%E8%88%87%E9%AC%86%E9%96%8B"><span class="nav-number">6.</span> <span class="nav-text">五、可重現實驗：雙 session 看釘子落下與鬆開</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E8%99%95%E7%BD%AE%E8%88%87%E9%A0%90%E9%98%B2%EF%BC%9A%E4%BB%A3%E5%83%B9%E8%AC%9B%E6%B8%85%E6%A5%9A"><span class="nav-number">7.</span> <span class="nav-text">六、處置與預防：代價講清楚</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">151</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">83</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">172</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">885k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">13:25</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-snapshot-xmin-horizon-deep-dive/";
+    this.page.identifier = "postgresql-snapshot-xmin-horizon-deep-dive/";
+    this.page.title = "PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
