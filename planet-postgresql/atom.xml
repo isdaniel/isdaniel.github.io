@@ -1789,18 +1789,18 @@
     <link href="https://isdaniel.github.io/pg2any-rust-introduce/"/>
     <id>https://isdaniel.github.io/pg2any-rust-introduce/</id>
     <published>2025-09-09T13:10:43.000Z</published>
-    <updated>2026-12-22T10:49:00.000Z</updated>
+    <updated>2026-12-27T03:49:00.000Z</updated>
     <author><name>Daniel Shih</name></author>
-    <summary>pg2any is a Rust CDC library that streams PostgreSQL changes via logical replication to MySQL, SQL Server, SQLite, or Kafka with crash-safe persistence</summary>
+    <summary>pg2any is a Rust CDC library that streams PostgreSQL changes via logical replication to MySQL, SQL Server, SQLite, or Kafka, with an opt-in initial snapshot and crash-safe persistence</summary>
     <content type="html">&lt;h2 id=&quot;What-is-pg2any&quot;&gt;&lt;a href=&quot;#What-is-pg2any&quot; class=&quot;headerlink&quot; title=&quot;What is pg2any?&quot;&gt;&lt;/a&gt;What is pg2any?&lt;/h2&gt;&lt;p&gt;&lt;a target=&quot;_blank&quot; rel=&quot;noopener&quot; href=&quot;https://github.com/isdaniel/pg2any&quot;&gt;pg2any&lt;/a&gt; is a Rust library (published as &lt;code&gt;pg2any_lib&lt;/code&gt; on &lt;a target=&quot;_blank&quot; rel=&quot;noopener&quot; href=&quot;https://crates.io/crates/pg2any_lib&quot;&gt;crates.io&lt;/a&gt;) that builds production-ready Change Data Capture (CDC) pipelines. It reads PostgreSQL’s Write-Ahead Log (WAL) through logical replication and replays changes — inserts, updates, deletes, and truncates — to destination databases in real time.&lt;/p&gt;
 &lt;p&gt;Supported destinations:&lt;/p&gt;
 &lt;ul&gt;
-&lt;li&gt;&lt;strong&gt;MySQL&lt;/strong&gt; (via SQLx)&lt;/li&gt;
-&lt;li&gt;&lt;strong&gt;SQL Server&lt;/strong&gt; (via Tiberius)&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;MySQL&lt;/strong&gt; (via mysql_async, with &lt;code&gt;LOAD DATA LOCAL INFILE&lt;/code&gt; bulk loads)&lt;/li&gt;
+&lt;li&gt;&lt;strong&gt;SQL Server&lt;/strong&gt; (via Tiberius, with TDS Bulk Load)&lt;/li&gt;
 &lt;li&gt;&lt;strong&gt;SQLite&lt;/strong&gt; (via SQLx)&lt;/li&gt;
 &lt;li&gt;&lt;strong&gt;Kafka&lt;/strong&gt; (via rdkafka)&lt;/li&gt;
 &lt;/ul&gt;
-&lt;p&gt;Each destination is behind a Cargo feature flag (&lt;code&gt;mysql&lt;/code&gt;, &lt;code&gt;sqlserver&lt;/code&gt;, &lt;code&gt;sqlite&lt;/code&gt;, &lt;code&gt;kafka&lt;/code&gt;), so you compile only the drivers you need.&lt;/p&gt;
+&lt;p&gt;Each destination is behind a Cargo feature flag (&lt;code&gt;mysql&lt;/code&gt;, &lt;code&gt;sqlserver&lt;/code&gt;, &lt;code&gt;sqlite&lt;/code&gt;, &lt;code&gt;kafka&lt;/code&gt;). The first three are in the default feature set; Kafka and the &lt;code&gt;metrics&lt;/code&gt; feature are opt-in, and &lt;code&gt;default-features = false&lt;/code&gt; lets you compile only the drivers you need. You can also plug in your own destination: implement the &lt;code&gt;DestinationHandler&lt;/code&gt; trait and register it on the &lt;code&gt;Config&lt;/code&gt; (&lt;code&gt;.use_destination::&amp;lt;MyDest&amp;gt;()&lt;/code&gt; or &lt;code&gt;.custom_destination(...)&lt;/code&gt;) — no fork required.&lt;/p&gt;
 &lt;p&gt;A ready-to-run example application lives at &lt;a target=&quot;_blank&quot; rel=&quot;noopener&quot; href=&quot;https://github.com/isdaniel/rust_playground/tree/main/pg2any-example&quot;&gt;pg2any-example&lt;/a&gt;, and the underlying PostgreSQL streaming replication protocol is handled by the companion crate &lt;a target=&quot;_blank&quot; rel=&quot;noopener&quot; href=&quot;https://github.com/isdaniel/pg-walstream&quot;&gt;pg_walstream&lt;/a&gt;.&lt;/p&gt;
 &lt;h2 id=&quot;Architecture&quot;&gt;&lt;a href=&quot;#Architecture&quot; class=&quot;headerlink&quot; title=&quot;Architecture&quot;&gt;&lt;/a&gt;Architecture&lt;/h2&gt;&lt;p&gt;pg2any follows a &lt;strong&gt;producer–consumer&lt;/strong&gt; pattern with &lt;strong&gt;file-based transaction persistence&lt;/strong&gt; as the intermediary. This design gives crash safety: if the process dies mid-stream, committed-but-unexecuted transactions survive on disk and are replayed on restart.&lt;/p&gt;
 &lt;figure class=&quot;highlight nix&quot;&gt;&lt;table&gt;&lt;tr&gt;&lt;td class=&quot;gutter&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;1&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;2&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;3&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;4&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;5&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;6&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;7&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;8&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;9&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;10&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;11&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;12&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;td class=&quot;code&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;┌─────────────────┐        ┌──────────────────────────────────────┐       ┌──────────────────┐&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;│   PostgreSQL    │        │          pg2any CDC Engine            │       │   Destination    │&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;│                 │  WAL   │                                      │  SQL  │  MySQL &lt;span class=&quot;symbol&quot;&gt;/&lt;/span&gt; MSSQL   │&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;│  Logical Repli- │───────▶│  ┌──────────┐     ┌───────────────┐ │──────▶│  &lt;span class=&quot;symbol&quot;&gt;/&lt;/span&gt; SQLite        │&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;│  cation Stream  │        │  │ Producer  │────▶│ File Storage  │ │       │                  │&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;│                 │        │  └──────────┘     └───────┬───────┘ │       └──────────────────┘&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;└─────────────────┘        │                          │         │&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;                           │                   ┌──────▼───────┐ │       ┌──────────────────┐&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;                           │                   │   Consumer   │ │       │   Prometheus     │&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;                           │                   │ (Priority Q) │ │       │   &lt;span class=&quot;symbol&quot;&gt;/metrics&lt;/span&gt;       │&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;                           │                   └──────────────┘ │       │   &lt;span class=&quot;symbol&quot;&gt;/health&lt;/span&gt;        │&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;                           └──────────────────────────────────────┘       └──────────────────┘&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/figure&gt;
@@ -1855,6 +1855,8 @@
 &lt;li&gt;Multiple &lt;code&gt;DELETE&lt;/code&gt;s → combined &lt;code&gt;WHERE&lt;/code&gt; clauses with &lt;code&gt;OR&lt;/code&gt;.&lt;/li&gt;
 &lt;/ul&gt;
 &lt;p&gt;This is applied across the SQL destination types, with dialect-aware identifier quoting (backticks for MySQL, brackets for SQL Server, double quotes for SQLite) and respects &lt;code&gt;max_allowed_packet&lt;/code&gt; limits (MySQL) with an 80% safety margin.&lt;/p&gt;
+&lt;h3 id=&quot;Initial-Snapshot&quot;&gt;&lt;a href=&quot;#Initial-Snapshot&quot; class=&quot;headerlink&quot; title=&quot;Initial Snapshot&quot;&gt;&lt;/a&gt;Initial Snapshot&lt;/h3&gt;&lt;p&gt;Without a snapshot, pg2any replicates only changes made after its replication slot is created. With &lt;code&gt;CDC_INITIAL_SNAPSHOT=true&lt;/code&gt; (off by default) it first copies the rows that already exist in every table the publication resolves to, then hands over to the live WAL stream with no gap and no duplicate window. It runs only on the first start with a fresh slot; destination tables must already exist (pg2any creates no tables and propagates no DDL), and a target-table policy decides what happens to non-empty tables: &lt;code&gt;fail_if_not_empty&lt;/code&gt; (default), &lt;code&gt;truncate&lt;/code&gt;, or &lt;code&gt;append&lt;/code&gt;. Note the cost: the copy holds a &lt;code&gt;REPEATABLE READ&lt;/code&gt; transaction, so VACUUM cannot reclaim dead tuples database-wide until it ends, and the slot retains all WAL written meanwhile.&lt;/p&gt;
+&lt;h3 id=&quot;Bulk-Insert-and-Group-Commit&quot;&gt;&lt;a href=&quot;#Bulk-Insert-and-Group-Commit&quot; class=&quot;headerlink&quot; title=&quot;Bulk Insert and Group Commit&quot;&gt;&lt;/a&gt;Bulk Insert and Group Commit&lt;/h3&gt;&lt;p&gt;Large INSERT batches take a bulk path instead of row-by-row statements: &lt;code&gt;LOAD DATA LOCAL INFILE&lt;/code&gt; on MySQL and TDS Bulk Load on SQL Server (triggered at &lt;code&gt;CDC_BULK_INSERT_THRESHOLD&lt;/code&gt;, default 500 INSERT statements into one table), with a fallback to multi-value INSERT when a load cannot represent the data. On the consumer side, group commit is always on: transactions that are already queued are merged into one destination transaction (at most 128 transactions), so a backlog drains with far fewer destination commits while light load still applies each transaction on its own with no added latency.&lt;/p&gt;
 &lt;h3 id=&quot;Compressed-Storage&quot;&gt;&lt;a href=&quot;#Compressed-Storage&quot; class=&quot;headerlink&quot; title=&quot;Compressed Storage&quot;&gt;&lt;/a&gt;Compressed Storage&lt;/h3&gt;&lt;p&gt;When enabled via &lt;code&gt;PG2ANY_ENABLE_COMPRESSION=true&lt;/code&gt;, transaction files are stored as &lt;code&gt;.sql.gz&lt;/code&gt; with accompanying &lt;code&gt;.sql.gz.idx&lt;/code&gt; index files. Sync points are created every 1,000 statements, enabling O(1) seeking to arbitrary positions without decompressing the entire file — critical for efficient crash recovery of large transactions.&lt;/p&gt;
 &lt;h3 id=&quot;Monitoring&quot;&gt;&lt;a href=&quot;#Monitoring&quot; class=&quot;headerlink&quot; title=&quot;Monitoring&quot;&gt;&lt;/a&gt;Monitoring&lt;/h3&gt;&lt;p&gt;With the &lt;code&gt;metrics&lt;/code&gt; feature enabled, pg2any exposes a Prometheus-compatible HTTP server (default port 8080):&lt;/p&gt;
 &lt;ul&gt;
@@ -1875,17 +1877,10 @@
 &lt;/tr&gt;
 &lt;tr&gt;
 &lt;td&gt;v2&lt;/td&gt;
-&lt;td&gt;Adds streaming transactions for large in-progress transactions&lt;/td&gt;
-&lt;/tr&gt;
-&lt;tr&gt;
-&lt;td&gt;v3&lt;/td&gt;
-&lt;td&gt;Adds two-phase commit support&lt;/td&gt;
-&lt;/tr&gt;
-&lt;tr&gt;
-&lt;td&gt;v4&lt;/td&gt;
-&lt;td&gt;Additional protocol capabilities&lt;/td&gt;
+&lt;td&gt;Adds streaming transactions for large in-progress transactions (PostgreSQL 14+)&lt;/td&gt;
 &lt;/tr&gt;
 &lt;/tbody&gt;&lt;/table&gt;
+&lt;p&gt;pg2any requests protocol v2 when streaming is on (&lt;code&gt;CDC_STREAMING=true&lt;/code&gt;, the default for environment-based config) and v1 otherwise. Versions 3 and 4 only add two-phase commit and parallel streaming, which pg2any does not support.&lt;/p&gt;
 &lt;h2 id=&quot;Quick-Start&quot;&gt;&lt;a href=&quot;#Quick-Start&quot; class=&quot;headerlink&quot; title=&quot;Quick Start&quot;&gt;&lt;/a&gt;Quick Start&lt;/h2&gt;&lt;h3 id=&quot;Prerequisites&quot;&gt;&lt;a href=&quot;#Prerequisites&quot; class=&quot;headerlink&quot; title=&quot;Prerequisites&quot;&gt;&lt;/a&gt;Prerequisites&lt;/h3&gt;&lt;ul&gt;
 &lt;li&gt;PostgreSQL 10+ with &lt;code&gt;wal_level = logical&lt;/code&gt;&lt;/li&gt;
 &lt;li&gt;A destination (MySQL 8.0+, SQL Server, SQLite, or a Kafka broker)&lt;/li&gt;
@@ -1893,7 +1888,7 @@
 &lt;h3 id=&quot;PostgreSQL-Setup&quot;&gt;&lt;a href=&quot;#PostgreSQL-Setup&quot; class=&quot;headerlink&quot; title=&quot;PostgreSQL Setup&quot;&gt;&lt;/a&gt;PostgreSQL Setup&lt;/h3&gt;&lt;figure class=&quot;highlight sql&quot;&gt;&lt;table&gt;&lt;tr&gt;&lt;td class=&quot;gutter&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;1&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;2&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;3&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;4&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;5&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;6&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;7&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;8&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;9&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;td class=&quot;code&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- Verify logical replication is enabled&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;keyword&quot;&gt;SHOW&lt;/span&gt; wal_level;           &lt;span class=&quot;comment&quot;&gt;-- must be &amp;#x27;logical&amp;#x27;&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;keyword&quot;&gt;SHOW&lt;/span&gt; max_replication_slots;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;keyword&quot;&gt;SHOW&lt;/span&gt; max_wal_senders;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- Create a publication for the tables you want to replicate&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;keyword&quot;&gt;CREATE&lt;/span&gt; PUBLICATION cdc_pub &lt;span class=&quot;keyword&quot;&gt;FOR&lt;/span&gt; &lt;span class=&quot;keyword&quot;&gt;ALL&lt;/span&gt; TABLES;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- Or for specific tables:&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;-- CREATE PUBLICATION cdc_pub FOR TABLE orders, customers;&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/figure&gt;
 
 &lt;h3 id=&quot;Using-pg2any-as-a-Library&quot;&gt;&lt;a href=&quot;#Using-pg2any-as-a-Library&quot; class=&quot;headerlink&quot; title=&quot;Using pg2any as a Library&quot;&gt;&lt;/a&gt;Using pg2any as a Library&lt;/h3&gt;&lt;p&gt;Add &lt;code&gt;pg2any_lib&lt;/code&gt; to your &lt;code&gt;Cargo.toml&lt;/code&gt; with the destination features you need:&lt;/p&gt;
-&lt;figure class=&quot;highlight toml&quot;&gt;&lt;table&gt;&lt;tr&gt;&lt;td class=&quot;gutter&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;1&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;2&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;3&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;td class=&quot;code&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;section&quot;&gt;[dependencies]&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;attr&quot;&gt;pg2any_lib&lt;/span&gt; = &amp;#123; version = &lt;span class=&quot;string&quot;&gt;&amp;quot;0.11&amp;quot;&lt;/span&gt;, features = [&lt;span class=&quot;string&quot;&gt;&amp;quot;mysql&amp;quot;&lt;/span&gt;, &lt;span class=&quot;string&quot;&gt;&amp;quot;metrics&amp;quot;&lt;/span&gt;] &amp;#125;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;attr&quot;&gt;tokio&lt;/span&gt; = &amp;#123; version = &lt;span class=&quot;string&quot;&gt;&amp;quot;1&amp;quot;&lt;/span&gt;, features = [&lt;span class=&quot;string&quot;&gt;&amp;quot;full&amp;quot;&lt;/span&gt;] &amp;#125;&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/figure&gt;
+&lt;figure class=&quot;highlight toml&quot;&gt;&lt;table&gt;&lt;tr&gt;&lt;td class=&quot;gutter&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;1&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;2&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;3&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;td class=&quot;code&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;section&quot;&gt;[dependencies]&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;attr&quot;&gt;pg2any_lib&lt;/span&gt; = &amp;#123; version = &lt;span class=&quot;string&quot;&gt;&amp;quot;0.11&amp;quot;&lt;/span&gt;, default-features = &lt;span class=&quot;literal&quot;&gt;false&lt;/span&gt;, features = [&lt;span class=&quot;string&quot;&gt;&amp;quot;mysql&amp;quot;&lt;/span&gt;, &lt;span class=&quot;string&quot;&gt;&amp;quot;metrics&amp;quot;&lt;/span&gt;] &amp;#125;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;attr&quot;&gt;tokio&lt;/span&gt; = &amp;#123; version = &lt;span class=&quot;string&quot;&gt;&amp;quot;1&amp;quot;&lt;/span&gt;, features = [&lt;span class=&quot;string&quot;&gt;&amp;quot;full&amp;quot;&lt;/span&gt;] &amp;#125;&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/figure&gt;
 
 &lt;h3 id=&quot;Configuration-via-Environment-Variables&quot;&gt;&lt;a href=&quot;#Configuration-via-Environment-Variables&quot; class=&quot;headerlink&quot; title=&quot;Configuration via Environment Variables&quot;&gt;&lt;/a&gt;Configuration via Environment Variables&lt;/h3&gt;&lt;table&gt;
 &lt;thead&gt;
@@ -1921,12 +1916,22 @@
 &lt;tr&gt;
 &lt;td&gt;&lt;code&gt;CDC_REPLICATION_SLOT&lt;/code&gt;&lt;/td&gt;
 &lt;td&gt;Replication slot name&lt;/td&gt;
-&lt;td&gt;Required&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;cdc_slot&lt;/code&gt;&lt;/td&gt;
 &lt;/tr&gt;
 &lt;tr&gt;
 &lt;td&gt;&lt;code&gt;CDC_PUBLICATION&lt;/code&gt;&lt;/td&gt;
 &lt;td&gt;Publication name&lt;/td&gt;
-&lt;td&gt;Required&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;cdc_pub&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;CDC_STREAMING&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Stream in-progress transactions (PostgreSQL 14+, protocol v2; &lt;code&gt;false&lt;/code&gt; requests v1)&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;true&lt;/code&gt;&lt;/td&gt;
+&lt;/tr&gt;
+&lt;tr&gt;
+&lt;td&gt;&lt;code&gt;CDC_INITIAL_SNAPSHOT&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Copy existing rows before streaming (first start, fresh slot)&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;false&lt;/code&gt;&lt;/td&gt;
 &lt;/tr&gt;
 &lt;tr&gt;
 &lt;td&gt;&lt;code&gt;CDC_SCHEMA_MAPPING&lt;/code&gt;&lt;/td&gt;
@@ -1934,19 +1939,19 @@
 &lt;td&gt;None&lt;/td&gt;
 &lt;/tr&gt;
 &lt;tr&gt;
-&lt;td&gt;&lt;code&gt;CDC_PROTOCOL_VERSION&lt;/code&gt;&lt;/td&gt;
-&lt;td&gt;Protocol version (1–4)&lt;/td&gt;
-&lt;td&gt;&lt;code&gt;1&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;CDC_CHANNEL_CAPACITY&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Transaction channel capacity between producer and consumer&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;1000&lt;/code&gt;&lt;/td&gt;
 &lt;/tr&gt;
 &lt;tr&gt;
-&lt;td&gt;&lt;code&gt;CDC_STREAMING_MODE&lt;/code&gt;&lt;/td&gt;
-&lt;td&gt;Enable streaming transactions (requires v2+)&lt;/td&gt;
-&lt;td&gt;&lt;code&gt;false&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;CDC_BATCH_SIZE&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;SQL commands per batch execution&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;1000&lt;/code&gt;&lt;/td&gt;
 &lt;/tr&gt;
 &lt;tr&gt;
-&lt;td&gt;&lt;code&gt;CDC_BINARY_MODE&lt;/code&gt;&lt;/td&gt;
-&lt;td&gt;Binary format for protocol&lt;/td&gt;
-&lt;td&gt;&lt;code&gt;false&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;CDC_BULK_INSERT_THRESHOLD&lt;/code&gt;&lt;/td&gt;
+&lt;td&gt;Minimum INSERT statements to trigger the bulk path&lt;/td&gt;
+&lt;td&gt;&lt;code&gt;500&lt;/code&gt;&lt;/td&gt;
 &lt;/tr&gt;
 &lt;tr&gt;
 &lt;td&gt;&lt;code&gt;CDC_CONNECTION_TIMEOUT&lt;/code&gt;&lt;/td&gt;
@@ -1954,37 +1959,18 @@
 &lt;td&gt;&lt;code&gt;30&lt;/code&gt;&lt;/td&gt;
 &lt;/tr&gt;
 &lt;tr&gt;
-&lt;td&gt;&lt;code&gt;CDC_QUERY_TIMEOUT&lt;/code&gt;&lt;/td&gt;
-&lt;td&gt;Query timeout (seconds)&lt;/td&gt;
-&lt;td&gt;&lt;code&gt;60&lt;/code&gt;&lt;/td&gt;
-&lt;/tr&gt;
-&lt;tr&gt;
-&lt;td&gt;&lt;code&gt;CDC_BUFFER_SIZE&lt;/code&gt;&lt;/td&gt;
-&lt;td&gt;Transaction channel queue capacity&lt;/td&gt;
-&lt;td&gt;&lt;code&gt;1000&lt;/code&gt;&lt;/td&gt;
-&lt;/tr&gt;
-&lt;tr&gt;
-&lt;td&gt;&lt;code&gt;CDC_BATCH_SIZE&lt;/code&gt;&lt;/td&gt;
-&lt;td&gt;Batch size for destination inserts&lt;/td&gt;
-&lt;td&gt;&lt;code&gt;1000&lt;/code&gt;&lt;/td&gt;
-&lt;/tr&gt;
-&lt;tr&gt;
 &lt;td&gt;&lt;code&gt;PG2ANY_ENABLE_COMPRESSION&lt;/code&gt;&lt;/td&gt;
 &lt;td&gt;Enable gzip compression for SQL files&lt;/td&gt;
 &lt;td&gt;&lt;code&gt;false&lt;/code&gt;&lt;/td&gt;
 &lt;/tr&gt;
-&lt;tr&gt;
-&lt;td&gt;&lt;code&gt;PG2ANY_METRICS_PORT&lt;/code&gt;&lt;/td&gt;
-&lt;td&gt;Prometheus HTTP port&lt;/td&gt;
-&lt;td&gt;&lt;code&gt;8080&lt;/code&gt;&lt;/td&gt;
-&lt;/tr&gt;
 &lt;/tbody&gt;&lt;/table&gt;
+&lt;p&gt;These defaults are the ones of &lt;code&gt;load_config_from_env&lt;/code&gt;; &lt;code&gt;Config::builder()&lt;/code&gt; has its own (slot &lt;code&gt;pg2any_slot&lt;/code&gt;, publication &lt;code&gt;pg2any_pub&lt;/code&gt;, streaming off), so name the slot and publication explicitly if you move between the two. Older variables such as &lt;code&gt;CDC_PROTOCOL_VERSION&lt;/code&gt; and &lt;code&gt;CDC_QUERY_TIMEOUT&lt;/code&gt; are no longer read — a value only logs a warning.&lt;/p&gt;
 &lt;h3 id=&quot;Run-with-Docker-Compose&quot;&gt;&lt;a href=&quot;#Run-with-Docker-Compose&quot; class=&quot;headerlink&quot; title=&quot;Run with Docker Compose&quot;&gt;&lt;/a&gt;Run with Docker Compose&lt;/h3&gt;&lt;p&gt;The &lt;a target=&quot;_blank&quot; rel=&quot;noopener&quot; href=&quot;https://github.com/isdaniel/rust_playground/tree/main/pg2any-example&quot;&gt;example project&lt;/a&gt; includes a full Docker Compose stack with PostgreSQL, MySQL, the CDC application, and Prometheus:&lt;/p&gt;
 &lt;figure class=&quot;highlight bash&quot;&gt;&lt;table&gt;&lt;tr&gt;&lt;td class=&quot;gutter&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;1&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;2&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;3&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;4&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;5&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;6&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;7&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;8&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;td class=&quot;code&quot;&gt;&lt;pre&gt;&lt;span class=&quot;line&quot;&gt;git &lt;span class=&quot;built_in&quot;&gt;clone&lt;/span&gt; https://github.com/isdaniel/rust_playground.git&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;built_in&quot;&gt;cd&lt;/span&gt; rust_playground/pg2any-example&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;# Start all services&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;docker-compose up -d&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;&lt;span class=&quot;comment&quot;&gt;# Watch CDC logs&lt;/span&gt;&lt;/span&gt;&lt;br&gt;&lt;span class=&quot;line&quot;&gt;docker-compose logs -f cdc_app&lt;/span&gt;&lt;br&gt;&lt;/pre&gt;&lt;/td&gt;&lt;/tr&gt;&lt;/table&gt;&lt;/figure&gt;
 
 &lt;h2 id=&quot;Design-Decisions-Worth-Noting&quot;&gt;&lt;a href=&quot;#Design-Decisions-Worth-Noting&quot; class=&quot;headerlink&quot; title=&quot;Design Decisions Worth Noting&quot;&gt;&lt;/a&gt;Design Decisions Worth Noting&lt;/h2&gt;&lt;p&gt;&lt;strong&gt;File-based persistence over in-memory queues&lt;/strong&gt; — Using the filesystem as the intermediary between producer and consumer trades some latency for crash safety. If the process is killed, no committed transaction data is lost.&lt;/p&gt;
 &lt;p&gt;&lt;strong&gt;PreCommitHook for atomic checkpoints&lt;/strong&gt; — Executing the LSN checkpoint update inside the same destination transaction as the data changes eliminates an entire class of consistency bugs where the checkpoint and data can diverge.&lt;/p&gt;
-&lt;p&gt;&lt;strong&gt;Feature-gated compilation&lt;/strong&gt; — Database drivers and monitoring are behind Cargo features, so the binary only includes what you actually use. This reduces compile time, binary size, and attack surface.&lt;/p&gt;
+&lt;p&gt;&lt;strong&gt;Feature-gated compilation&lt;/strong&gt; — Database drivers and monitoring are behind Cargo features (MySQL&amp;#x2F;SQL Server&amp;#x2F;SQLite by default, Kafka and metrics opt-in), so with &lt;code&gt;default-features = false&lt;/code&gt; the binary only includes what you actually use. This reduces compile time, binary size, and attack surface.&lt;/p&gt;
 &lt;p&gt;&lt;strong&gt;Transaction segmentation at 64 MB&lt;/strong&gt; — Large transactions (e.g., bulk imports) are split across multiple files to prevent unbounded memory and disk usage.&lt;/p&gt;
 &lt;h2 id=&quot;Testing&quot;&gt;&lt;a href=&quot;#Testing&quot; class=&quot;headerlink&quot; title=&quot;Testing&quot;&gt;&lt;/a&gt;Testing&lt;/h2&gt;&lt;p&gt;pg2any has 104+ tests across 16 test files, covering:&lt;/p&gt;
 &lt;ul&gt;
