@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-btree-deduplication-index-bloat-deep-dive.png">
+<meta property="article:published_time" content="2026-12-28T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-28T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="B-tree">
+<meta property="article:tag" content="Index">
+<meta property="article:tag" content="Internals">
+<meta property="article:tag" content="Performance">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Vacuum">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-btree-deduplication-index-bloat-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價 | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,B-tree,deduplication,deduplicate_items,posting list,index bloat,bottom-up index deletion,REINDEX CONCURRENTLY,fillfactor,pageinspect,pgstatindex">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/"},"headline":"PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價","description":"低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。","datePublished":"2026-12-28T01:16:00.000Z","dateModified":"2026-12-28T01:16:00.000Z","wordCount":3556,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,B-tree,deduplication,deduplicate_items,posting list,index bloat,bottom-up index deletion,REINDEX CONCURRENTLY,fillfactor,pageinspect,pgstatindex","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-btree-deduplication-index-bloat-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Internals","item":"https://isdaniel.github.io/categories/PostgreSQL/Internals/"},{"@type":"ListItem","position":4,"name":"PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價","item":"https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">172</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">83</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">152</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-28 09:16:00" datetime="2026-12-28T09:16:00+08:00">2026-12-28</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Internals/" rel="index"><span>Internals</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-btree-deduplication-index-bloat-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-btree-deduplication-index-bloat-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>7.7k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>7 分鐘</span>
+            </span>
+            <div class="post-description">低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-btree-deduplication-index-bloat-deep-dive.png">
+        </div>
+        <h2 id="前言：刪掉九成資料，index-還是原來大小"><a href="#前言：刪掉九成資料，index-還是原來大小" class="headerlink" title="前言：刪掉九成資料，index 還是原來大小"></a>前言：刪掉九成資料，index 還是原來大小</h2><p>PostgreSQL 維運有兩個看似矛盾的觀察。第一個：<code>status</code> 欄位只有三種值、幾千萬列，建出來的 B-tree 卻比「每列一份 key」的估算小很多。第二個：一張表刪掉九成資料、VACUUM 也跑完了，表檔案或許縮了，index 卻幾乎沒變小，直到有人跑 <code>REINDEX</code> 才一次掉下來。</p>
+<p>兩個現象是同一套機制的兩面：<strong>B-tree leaf page 的空間管理是增量的、懶的</strong>。它用 deduplication（去重）把重複 key 壓成 posting list，用 bottom-up deletion 增量清掉更新留下的舊 index tuple；但它不會主動把半空的 page 還給作業系統。理解這三件事，你才知道什麼時候該等它自己清、什麼時候該 <code>REINDEX CONCURRENTLY</code>、什麼時候問題根本不在 index。</p>
+<p>更新為什麼會製造 index 垃圾，先看 <a href="/postgresql-hotupdate-vacuum/">postgresql HOT (heap only tuple) update 深入淺出</a>：HOT 成立時 index 不動，HOT 不成立時每個 index 都要新增一筆指向新版本的 entry。Index entry 沒有可見性資訊、要靠 visibility map 的故事見 <a href="/postgresql-visibility-map-index-only-scan-heap-fetches/">Visibility Map 與 Heap Fetches 深度解析</a>；表本體的膨脹回收見 <a href="/postgresql-19-repack-concurrently/">PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？</a>；整體排查流程見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>。更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>。</p>
+<p>先講結論，後面再證明：</p>
+<ul>
+<li>**Deduplication（PostgreSQL 13+，預設開啟）**把 leaf page 上 key 完全相同的多筆 index tuple 合併成一筆 posting list tuple：key 只存一份，後面跟一串排序過的 heap TID。低基數欄位（status、tenant_id、boolean）的 index 因此小得多，掃描也少讀 page。</li>
+<li>**Bottom-up index deletion（PostgreSQL 14+）**在 page 即將因「版本 churn」split 時，增量刪掉同一邏輯列的舊版本 entry。它是 VACUUM 之外第二道清理，專治「UPDATE 沒改到 index 欄位、卻每個 index 都多一筆」的累積。</li>
+<li>兩者都不回收「半空 page」。大量刪除後 index 不縮小是設計，不是 bug；要把空間真的還回去只能重建（<code>REINDEX</code>），而 <code>REINDEX CONCURRENTLY</code> 的代價是兩次全表掃描加等待舊交易，失敗還會留下 invalid index 要清理。</li>
+</ul>
+<h2 id="一、Posting-list：key-存一份，TID-排一串"><a href="#一、Posting-list：key-存一份，TID-排一串" class="headerlink" title="一、Posting list：key 存一份，TID 排一串"></a>一、Posting list：key 存一份，TID 排一串</h2><p>普通 B-tree leaf tuple 是 <code>(key, heap TID)</code> 一對一。Deduplication 把同一 leaf page 上 key 完全相同的一組 tuple 合併：</p>
+<figure class="highlight text"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">去重前:  (&#x27;open&#x27;, TID1) (&#x27;open&#x27;, TID2) (&#x27;open&#x27;, TID3) (&#x27;open&#x27;, TID4)</span><br><span class="line">去重後:  (&#x27;open&#x27;, [TID1, TID2, TID3, TID4])   -- 一筆 posting list tuple</span><br></pre></td></tr></table></figure>
+
+<p>幾個機制細節決定了它的實際效果（官方文件 B-Tree Implementation 章節）：</p>
+<ul>
+<li><strong>Duplicate 的定義是全部 key 欄位都相同。</strong> <code>(status, region)</code> 複合 index 只合併兩欄都一樣的列；<code>status</code> 相同但 <code>region</code> 不同不算。設計複合 index 時把低基數欄位放前面，去重收益與 prefix 查詢收益是同一件事。</li>
+<li><strong>NULL 也算 duplicate。</strong> 即使 SQL 語意上 <code>NULL = NULL</code> 不是 true，物理層仍把 NULL key 合併成 posting list——<code>IS NULL</code> 查詢一樣受益。</li>
+<li><strong>去重是懶的。</strong> 一般 INSERT 不會每次都維護 posting list；只有當新 tuple 塞不進 leaf page、且先試的 index tuple deletion 也騰不出空間時，才做一輪 deduplication pass 把同頁重複 key 合併，騰出空間避免 split。換句話說，posting list 是「page 滿了才壓縮」，不是「寫入時即時壓縮」——剛建好或剛大量寫入的 index，物理形狀可能還沒到最緊湊。</li>
+<li><strong>建 index 時則是主動的。</strong> <code>CREATE INDEX</code> &#x2F; <code>REINDEX</code> 讀的是排序過的輸入，會在寫入 leaf page 前就把同 key 分組合併成 posting list。所以重建後的 index 通常是它最緊湊的形狀，這也是「REINDEX 後變小」的一部分原因，不全是清垃圾。</li>
+<li><strong>Unique index 也能去重，但有啟發式門檻。</strong> Unique index 理論上沒有重複 key，實務上卻有：同一邏輯列的舊版本 entry（UPDATE 留下的 churn）在清理前與新版本 key 相同。官方文件指出 unique index 的 dedup 會先用 heuristic 判斷這一輪值不值得做，沒把握就直接 split，避免白燒 CPU；它與 bottom-up deletion 互補，長交易釘住 horizon、垃圾清不掉時尤其有用。</li>
+</ul>
+<p>代價面：讀取 posting list 不比讀普通 tuple 貴（官方文件明說 read-only 工作負載沒有懲罰）；寫入面，幾乎沒有重複 key 的 index（例如 UUID 主鍵）會付一筆小的固定檢查成本。真的介意可以 per-index 關閉：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE</span> INDEX orders_status_idx <span class="keyword">ON</span> orders (status)</span><br><span class="line">  <span class="keyword">WITH</span> (deduplicate_items <span class="operator">=</span> off);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 既有 index 改設定只影響之後的寫入行為，</span></span><br><span class="line"><span class="comment">-- 已存在的 posting list 不會被拆開；要全面生效需 REINDEX</span></span><br><span class="line"><span class="keyword">ALTER</span> INDEX orders_status_idx <span class="keyword">SET</span> (deduplicate_items <span class="operator">=</span> off);</span><br></pre></td></tr></table></figure>
+
+<h2 id="二、哪些-index-不能去重：先查再怪它沒生效"><a href="#二、哪些-index-不能去重：先查再怪它沒生效" class="headerlink" title="二、哪些 index 不能去重：先查再怪它沒生效"></a>二、哪些 index 不能去重：先查再怪它沒生效</h2><p>Deduplication 不是所有 B-tree 都能用，安全性在 <code>CREATE INDEX</code> &#x2F; <code>REINDEX</code> 時判定。官方文件列的限制，實務上最常踩到這幾條：</p>
+<table>
+<thead>
+<tr>
+<th>情況</th>
+<th>為什麼不能</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>INCLUDE</code> 欄位的 covering index</td>
+<td>INCLUDE 欄位不參與排序、每列值不同，合併會遺失它們——<strong>永遠不能去重</strong></td>
+</tr>
+<tr>
+<td><code>numeric</code>、<code>jsonb</code></td>
+<td>相等但顯示 scale 不同的值（如 <code>1.0</code> 與 <code>1.00</code>）必須保留區別；jsonb 內部用 numeric</td>
+</tr>
+<tr>
+<td><code>float4</code> &#x2F; <code>float8</code></td>
+<td><code>-0</code> 與 <code>0</code> 等相等但位元不同的值要保留</td>
+</tr>
+<tr>
+<td>text&#x2F;varchar&#x2F;char + nondeterministic collation</td>
+<td>不同字串被判定相等，合併會遺失原值</td>
+</tr>
+<tr>
+<td>容器型別（composite、array、range）</td>
+<td>實作限制，官方文件說未來版本可能解除</td>
+</tr>
+</tbody></table>
+<p>第一條最值得記住：你在 <a href="/postgresql-visibility-map-index-only-scan-heap-fetches/">Visibility Map 文</a> 裡學到用 <code>INCLUDE</code> 做 covering index 換 index-only scan，代價之一就是放棄去重。低基數 key + INCLUDE 寬欄位的 index，物理大小可能比預期大一截——這不是膨脹，是你買的東西。評估 covering index 時把這筆算進去。</p>
+<p>查一個 index 目前的 storage parameter：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> indexrelid::regclass <span class="keyword">AS</span> index_name,</span><br><span class="line">       pg_size_pretty(pg_relation_size(indexrelid)) <span class="keyword">AS</span> size,</span><br><span class="line">       (<span class="keyword">SELECT</span> reloptions <span class="keyword">FROM</span> pg_class <span class="keyword">WHERE</span> oid <span class="operator">=</span> indexrelid) <span class="keyword">AS</span> options</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_user_indexes</span><br><span class="line"><span class="keyword">WHERE</span> relname <span class="operator">=</span> <span class="string">&#x27;orders&#x27;</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> pg_relation_size(indexrelid) <span class="keyword">DESC</span>;</span><br></pre></td></tr></table></figure>
+
+<p>注意 <code>reloptions</code> 為 NULL 代表用預設值（<code>deduplicate_items = on</code>、<code>fillfactor = 90</code>，B-tree 預設）。<code>fillfactor</code> 是另一回事：它決定建 index 與右端成長時 leaf page 填多滿，留空間給後續插入減少 split；它不影響去重，兩者不要混為一談。</p>
+<h2 id="三、Bottom-up-deletion：VACUUM-之外的第二道清理"><a href="#三、Bottom-up-deletion：VACUUM-之外的第二道清理" class="headerlink" title="三、Bottom-up deletion：VACUUM 之外的第二道清理"></a>三、Bottom-up deletion：VACUUM 之外的第二道清理</h2><p>去重壓的是「同 key 多列」；另一種 index 垃圾是「同列多版本」。UPDATE 改了任何一欄、且 HOT 不成立時（改到 index 欄位、或原 page 沒空間），每個 index 都新增一筆指向新 heap 版本的 entry，舊 entry 留在原地等清理。對 index 而言它不知道這是同一邏輯列的兩個版本，每筆 entry 都是獨立物件。</p>
+<p>傳統清理靠 VACUUM：autovacuum 達到表級門檻後掃描 heap、收集 dead TID，再逐一清每個 index。這是「由上而下」、批次的。PostgreSQL 14 起 B-tree 多了<strong>由下而上</strong>的增量清理：</p>
+<ul>
+<li>觸發點是預期的「version churn page split」——新 entry 塞不進 leaf page、且判斷這一頁的擁擠主要來自舊版本累積時，先做一輪 bottom-up deletion pass，刪掉疑似垃圾的舊版本 entry，能避免 split 就不 split。</li>
+<li>它只處理「UPDATE 沒有邏輯修改到」的 index：若這次 UPDATE 改的正是這個 index 的 key，舊 entry 的 key 與新 entry 不同、散在不同 page，集中清理無從下手，這種 churn 只能等 VACUUM。</li>
+<li>它沒有強保證：不保證最舊的垃圾 entry 多老。官方文件明說，完整的「clean sweep」最終仍需要 VACUUM。Bottom-up deletion 的價值是把平均與最壞的版本數壓低，讓 index scan 不必在一堆死 entry 裡翻找，延遲更平穩。</li>
+</ul>
+<p>實務推論：更新頻繁但很少改 index key 的表（例如訂單狀態機以外的欄位一直被寫），index 大小會在一個區間內自我平衡，不必排程 REINDEX；反過來，每次 UPDATE 都改 index key 的表，churn 散佈全樹，靠 autovacuum 節奏與 HOT 條件（fillfactor 留空間、少在常更新欄位建 index）才是正解，REINDEX 只是事後收拾。</p>
+<h2 id="四、Index-bloat-的真身：半空-page-不還給-OS"><a href="#四、Index-bloat-的真身：半空-page-不還給-OS" class="headerlink" title="四、Index bloat 的真身：半空 page 不還給 OS"></a>四、Index bloat 的真身：半空 page 不還給 OS</h2><p>把前兩節合起來，bloat 的判讀就清楚了。B-tree 會重用完全空掉的 page，但「只剩幾筆 key 的半空 page」會一直佔著。大量 DELETE 後每頁都半空，index 檔案大小不變、但有效密度腰斬——這就是 index bloat。它不影響正確性，影響的是掃描要讀的 page 數與 cache 效率。</p>
+<p>先量測再動手。<code>pageinspect</code> 擴充套件提供 index 層級統計（需要安裝擴充套件與適當權限）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE</span> EXTENSION IF <span class="keyword">NOT</span> <span class="keyword">EXISTS</span> pageinspect;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- avg_leaf_density: leaf page 平均填滿率（百分比）</span></span><br><span class="line"><span class="comment">-- leaf_fragmentation: leaf page 在檔案中的碎片程度</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> pgstatindex(<span class="string">&#x27;orders_status_idx&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<p>判讀原則：<code>avg_leaf_density</code> 接近 fillfactor 預設的 90 附近屬健康；長期低於一半、且表經歷過大量刪除或 key 大搬家，才考慮重建。不要只看 index 絕對大小——大而密的 index 是正常的，大而疏的才是 bloat。本文不附實測數字，密度門檻請對照你自己的 fillfactor 設定與工作負載。</p>
+<p>也要分清 bloat 與「index 本來就該這麼大」：INCLUDE 欄位、低去重率的 key、fillfactor 刻意調低，都是設計選擇。REINDEX 只能回收前者，回收不了後者——重建完大小一樣，還白付兩次掃描。</p>
+<h2 id="五、REINDEX-CONCURRENTLY：不擋寫入的代價清單"><a href="#五、REINDEX-CONCURRENTLY：不擋寫入的代價清單" class="headerlink" title="五、REINDEX CONCURRENTLY：不擋寫入的代價清單"></a>五、REINDEX CONCURRENTLY：不擋寫入的代價清單</h2><p>決定重建後，生產環境幾乎都用 <code>CONCURRENTLY</code>（PostgreSQL 12+）。它不拿擋寫入的鎖，代價寫在官方文件的步驟裡：</p>
+<ol>
+<li>在 catalog 建立新 index 定義，對 table 與 index 拿 session 級 <code>SHARE UPDATE EXCLUSIVE</code> 鎖（擋 schema 變更，不擋讀寫）。</li>
+<li><strong>掃描 table 兩次</strong>：第一次建新 index，第二次補上期間被 INSERT&#x2F;UPDATE&#x2F;DELETE 改動的列；中間要等舊交易結束。</li>
+<li>交換新舊 index、等還在用舊 index 的查詢結束、drop 舊 index、釋放鎖。</li>
+</ol>
+<p>處置要點：</p>
+<ul>
+<li><strong>磁碟要先算。</strong> 重建期間新舊兩份 index 同時存在，尖峰空間約是該 index 大小的兩倍（加上 WAL）。磁碟只剩一份 index 空間時不要啟動。</li>
+<li><strong>不能放在 transaction block 裡</strong>，也不能對 system catalog 用；exclusion constraint 的 index 不支援 concurrently。</li>
+<li><strong>失敗會留 invalid index。</strong> 唯一性衝突、取消、當機都可能留下標記 INVALID 的新 index：它不被查詢使用、但仍吃寫入維護成本。名字以 <code>ccnew</code> 結尾的是失敗的新 index，<code>DROP INDEX</code> 後重跑；以 <code>ccold</code> 結尾的是沒 drop 掉的舊 index，確認新 index 已生效後 drop 它。定期巡檢 invalid index 是基本功：</li>
+</ul>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> indexrelid::regclass <span class="keyword">AS</span> invalid_index, indrelid::regclass <span class="keyword">AS</span> table_name</span><br><span class="line"><span class="keyword">FROM</span> pg_index</span><br><span class="line"><span class="keyword">WHERE</span> <span class="keyword">NOT</span> indisvalid;</span><br></pre></td></tr></table></figure>
+
+<ul>
+<li><strong>長交易會拖住它。</strong> 等待舊交易結束是步驟的一部分；一個 idle in transaction 釘住的不只是 VACUUM（見 <a href="/postgresql-snapshot-xmin-horizon-deep-dive/">Snapshot 與 xmin Horizon 文</a>），也會讓 REINDEX CONCURRENTLY 卡在等待階段、兩份 index 一直佔著磁碟。啟動前先查 <code>pg_stat_activity</code> 有沒有老交易。</li>
+</ul>
+<p>普通 <code>REINDEX</code>（不加 CONCURRENTLY）只掃一次、較便宜，但鎖住寫入直到完成——維護窗口夠大、index 不大時它反而是對的選擇。選哪個是停機時間與資源的取捨，不是新舊之分。</p>
+<h2 id="六、可重現實驗：親手看去重與-bloat"><a href="#六、可重現實驗：親手看去重與-bloat" class="headerlink" title="六、可重現實驗：親手看去重與 bloat"></a>六、可重現實驗：親手看去重與 bloat</h2><p>在測試 cluster 跑（數字依環境而異，本文只給形狀判讀，不編造結果）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE TABLE</span> dedup_demo (id <span class="type">bigint</span>, status text, payload text);</span><br><span class="line"><span class="keyword">INSERT INTO</span> dedup_demo</span><br><span class="line"><span class="keyword">SELECT</span> g, (<span class="keyword">ARRAY</span>[<span class="string">&#x27;open&#x27;</span>,<span class="string">&#x27;paid&#x27;</span>,<span class="string">&#x27;closed&#x27;</span>])[<span class="number">1</span> <span class="operator">+</span> g <span class="operator">%</span> <span class="number">3</span>], md5(g::text)</span><br><span class="line"><span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">300000</span>) <span class="keyword">AS</span> g;</span><br><span class="line"></span><br><span class="line"><span class="keyword">CREATE</span> INDEX dedup_on_idx  <span class="keyword">ON</span> dedup_demo (status);</span><br><span class="line"><span class="keyword">CREATE</span> INDEX dedup_off_idx <span class="keyword">ON</span> dedup_demo (status)</span><br><span class="line">  <span class="keyword">WITH</span> (deduplicate_items <span class="operator">=</span> off);</span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> indexrelid::regclass, pg_size_pretty(pg_relation_size(indexrelid))</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_user_indexes <span class="keyword">WHERE</span> relname <span class="operator">=</span> <span class="string">&#x27;dedup_demo&#x27;</span>;</span><br><span class="line"><span class="comment">-- 預期形狀: dedup_on 明顯小於 dedup_off（key 只存一份 + TID 串）</span></span><br></pre></td></tr></table></figure>
+
+<p>再製造 bloat 並觀察三個階段的大小：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">DELETE</span> <span class="keyword">FROM</span> dedup_demo <span class="keyword">WHERE</span> id <span class="operator">%</span> <span class="number">10</span> <span class="operator">&lt;&gt;</span> <span class="number">0</span>;   <span class="comment">-- 刪九成</span></span><br><span class="line">VACUUM dedup_demo;</span><br><span class="line"><span class="comment">-- 量一次大小: 預期 index 幾乎沒縮（半空 page 不還 OS）</span></span><br><span class="line">REINDEX INDEX CONCURRENTLY dedup_on_idx;</span><br><span class="line"><span class="comment">-- 再量一次: 預期明顯縮小（重建 + 建置時主動去重）</span></span><br></pre></td></tr></table></figure>
+
+<p>若你的環境結果形狀不同，先檢查：index 是否含 INCLUDE 欄位、key 型別是否在不能去重清單、刪除是否均勻打散（集中刪一段 key 範圍會整頁空掉被重用，bloat 反而輕）。</p>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> 低基數欄位 index 比預期大時，先查是否用了 <code>INCLUDE</code>（永遠不能去重）或 key 型別在限制清單（numeric&#x2F;jsonb&#x2F;float&#x2F;nondeterministic collation），再懷疑 bloat。</li>
+<li><input disabled="" type="checkbox"> 複合 index 把低基數欄位放前面，去重與 prefix 查詢同時受益；duplicate 的定義是全部 key 欄位相同。</li>
+<li><input disabled="" type="checkbox"> 幾乎無重複 key 的寫入密集 index，可評估 <code>deduplicate_items = off</code> 省固定檢查成本；改設定不拆既有 posting list，要全面生效需 REINDEX。</li>
+<li><input disabled="" type="checkbox"> 更新頻繁的表先看 HOT 比例與是否常改 index key：前者決定 churn 量，bottom-up deletion 只幫得上沒改 key 的 index。</li>
+<li><input disabled="" type="checkbox"> 判斷 bloat 用 <code>pgstatindex</code> 的 <code>avg_leaf_density</code> 對照 fillfactor，不要只看 index 絕對大小；大而密是健康，大而疏才重建。</li>
+<li><input disabled="" type="checkbox"> <code>REINDEX CONCURRENTLY</code> 前算磁碟（新舊兩份並存）、查長交易與 idle in transaction；它掃兩次表、不能放 transaction block。</li>
+<li><input disabled="" type="checkbox"> 定期巡檢 <code>pg_index.indisvalid = false</code> 的 invalid index，依 <code>ccnew</code>&#x2F;<code>ccold</code> 後綴處置，不要讓它默默吃寫入成本。</li>
+<li><input disabled="" type="checkbox"> 大量刪除後 index 不縮小是設計（半空 page 不還 OS）；排程 REINDEX 前先確認密度真的低，不要把例行重建當保養。</li>
+</ul>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/btree-implementation.html">PostgreSQL 文件：B-Tree Implementation（Bottom-up Index Deletion &#x2F; Deduplication）</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/sql-reindex.html">PostgreSQL 文件：REINDEX（Rebuilding Indexes Concurrently）</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/routine-reindex.html">PostgreSQL 文件：Routine Reindexing</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/pageinspect.html">PostgreSQL 文件：pageinspect（pgstatindex &#x2F; bt_page_stats）</a></li>
+<li>原始碼：<code>src/backend/access/nbtree/README</code>、<code>src/backend/access/nbtree/nbtdedup.c</code>（去重與 bottom-up deletion 實作）</li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/">https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-snapshot-xmin-horizon-deep-dive/" rel="bookmark">PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？</a></div>
+        <div class="popular-posts-excerpt"><p>Snapshot 不是資料副本，而是 xmin/xmax/xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-shared-buffers-clock-sweep-deep-dive/" rel="bookmark">PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？</a></div>
+        <div class="popular-posts-excerpt"><p>shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache/pg_stat_io 判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-visibility-map-index-only-scan-heap-fetches/" rel="bookmark">PostgreSQL Index Only Scan 為什麼還在讀 Heap？Visibility Map 與 Heap Fetches 深度解析</a></div>
+        <div class="popular-posts-excerpt"><p>Index Only Scan 不是保證不讀 heap：index entry 沒有 xmin/xmax，可見性要靠 visibility map 的 all-visible bit。本文拆 VM 兩種 bit、誰設定誰清除、planner 如何用 relallvisible 估成本，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-18-async-io-skip-scan-deep-dive-en/" rel="bookmark">PostgreSQL 18 Deep Dive: How Asynchronous I/O (AIO) and B-tree Skip Scan Change the Read Path</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 18 AIO and B-tree skip scan: io_method modes, effective_io_concurrency default 16, pg_aios, and skip scan cost without a leading column.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-18-async-io-skip-scan-deep-dive/" rel="bookmark">PostgreSQL 18 深度解析：非同步 I/O（AIO）與 B-tree Skip Scan 如何改變讀取路徑</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 18 AIO 與 B-tree skip scan 深度解析：io_method 三模式、effective_io_concurrency 預設 16、pg_aios 觀測，及缺前導欄時 skip scan 的成本與邊界，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently-en/" rel="bookmark">PostgreSQL 19 REPACK: VACUUM FULL Without the Downtime — and What It Costs</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 REPACK (CONCURRENTLY) rewrites a bloated table while reads/writes continue, brief ACCESS EXCLUSIVE lock at swap. Limits vs pg_repack.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-19-repack-concurrently/" rel="bookmark">PostgreSQL 19 REPACK：不用停機回收表膨脹，代價是什麼？</a></div>
+        <div class="popular-posts-excerpt"><p>PostgreSQL 19 新增 REPACK (CONCURRENTLY)：大部分時間不擋讀寫、最後換檔短暫獨佔鎖即可回收表膨脹，取代 VACUUM FULL 與 CLUSTER。對照舊工具與限制。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-checkpoint-full-page-writes-wal-amplification/" rel="bookmark">PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？</a></div>
+        <div class="popular-posts-excerpt"><p>Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal/pg_stat_checkpointer 的判讀，附可重現 SQL。</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance/" rel="tag"># Performance</a>
+              <a href="/tags/Index/" rel="tag"># Index</a>
+              <a href="/tags/B-tree/" rel="tag"># B-tree</a>
+              <a href="/tags/Vacuum/" rel="tag"># Vacuum</a>
+              <a href="/tags/Internals/" rel="tag"># Internals</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-snapshot-xmin-horizon-deep-dive/" rel="prev" title="PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E5%88%AA%E6%8E%89%E4%B9%9D%E6%88%90%E8%B3%87%E6%96%99%EF%BC%8Cindex-%E9%82%84%E6%98%AF%E5%8E%9F%E4%BE%86%E5%A4%A7%E5%B0%8F"><span class="nav-number">1.</span> <span class="nav-text">前言：刪掉九成資料，index 還是原來大小</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81Posting-list%EF%BC%9Akey-%E5%AD%98%E4%B8%80%E4%BB%BD%EF%BC%8CTID-%E6%8E%92%E4%B8%80%E4%B8%B2"><span class="nav-number">2.</span> <span class="nav-text">一、Posting list：key 存一份，TID 排一串</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81%E5%93%AA%E4%BA%9B-index-%E4%B8%8D%E8%83%BD%E5%8E%BB%E9%87%8D%EF%BC%9A%E5%85%88%E6%9F%A5%E5%86%8D%E6%80%AA%E5%AE%83%E6%B2%92%E7%94%9F%E6%95%88"><span class="nav-number">3.</span> <span class="nav-text">二、哪些 index 不能去重：先查再怪它沒生效</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81Bottom-up-deletion%EF%BC%9AVACUUM-%E4%B9%8B%E5%A4%96%E7%9A%84%E7%AC%AC%E4%BA%8C%E9%81%93%E6%B8%85%E7%90%86"><span class="nav-number">4.</span> <span class="nav-text">三、Bottom-up deletion：VACUUM 之外的第二道清理</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81Index-bloat-%E7%9A%84%E7%9C%9F%E8%BA%AB%EF%BC%9A%E5%8D%8A%E7%A9%BA-page-%E4%B8%8D%E9%82%84%E7%B5%A6-OS"><span class="nav-number">5.</span> <span class="nav-text">四、Index bloat 的真身：半空 page 不還給 OS</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81REINDEX-CONCURRENTLY%EF%BC%9A%E4%B8%8D%E6%93%8B%E5%AF%AB%E5%85%A5%E7%9A%84%E4%BB%A3%E5%83%B9%E6%B8%85%E5%96%AE"><span class="nav-number">6.</span> <span class="nav-text">五、REINDEX CONCURRENTLY：不擋寫入的代價清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E5%AF%A6%E9%A9%97%EF%BC%9A%E8%A6%AA%E6%89%8B%E7%9C%8B%E5%8E%BB%E9%87%8D%E8%88%87-bloat"><span class="nav-number">7.</span> <span class="nav-text">六、可重現實驗：親手看去重與 bloat</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">152</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">83</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">172</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">904k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">13:42</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-btree-deduplication-index-bloat-deep-dive/";
+    this.page.identifier = "postgresql-btree-deduplication-index-bloat-deep-dive/";
+    this.page.title = "PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
