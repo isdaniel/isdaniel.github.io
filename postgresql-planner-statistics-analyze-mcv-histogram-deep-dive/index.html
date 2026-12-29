@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="EXPLAIN 預估 rows 差一百倍時，問題通常不在 cost 參數，而在統計資訊。本文拆 ANALYZE 的抽樣、MCV、histogram、n_distinct 與 extended statistics，附可重現 SQL 與判讀方法。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="EXPLAIN 預估 rows 差一百倍時，問題通常不在 cost 參數，而在統計資訊。本文拆 ANALYZE 的抽樣、MCV、histogram、n_distinct 與 extended statistics，附可重現 SQL 與判讀方法。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive.png">
+<meta property="article:published_time" content="2026-12-29T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-29T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="ANALYZE">
+<meta property="article:tag" content="Internals">
+<meta property="article:tag" content="Performance">
+<meta property="article:tag" content="Planner">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Statistics">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫 | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,planner statistics,ANALYZE,pg_stats,most_common_vals,histogram_bounds,n_distinct,default_statistics_target,extended statistics,CREATE STATISTICS,selectivity,correlation">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/"},"headline":"PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫","description":"EXPLAIN 預估 rows 差一百倍時，問題通常不在 cost 參數，而在統計資訊。本文拆 ANALYZE 的抽樣、MCV、histogram、n_distinct 與 extended statistics，附可重現 SQL 與判讀方法。","datePublished":"2026-12-29T01:16:00.000Z","dateModified":"2026-12-29T01:16:00.000Z","wordCount":3165,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,planner statistics,ANALYZE,pg_stats,most_common_vals,histogram_bounds,n_distinct,default_statistics_target,extended statistics,CREATE STATISTICS,selectivity,correlation","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Internals","item":"https://isdaniel.github.io/categories/PostgreSQL/Internals/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫","item":"https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">175</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">83</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">153</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-29 09:16:00" datetime="2026-12-29T09:16:00+08:00">2026-12-29</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Internals/" rel="index"><span>Internals</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>7.2k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>7 分鐘</span>
+            </span>
+            <div class="post-description">EXPLAIN 預估 rows 差一百倍時，問題通常不在 cost 參數，而在統計資訊。本文拆 ANALYZE 的抽樣、MCV、histogram、n_distinct 與 extended statistics，附可重現 SQL 與判讀方法。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive.png">
+        </div>
+        <h2 id="前言：index-明明存在，planner-卻選了-seq-scan"><a href="#前言：index-明明存在，planner-卻選了-seq-scan" class="headerlink" title="前言：index 明明存在，planner 卻選了 seq scan"></a>前言：index 明明存在，planner 卻選了 seq scan</h2><p>慢查詢排查最常見的誤判，是看到 <code>EXPLAIN</code> 沒走 index 就急著加 index 或調 <code>random_page_cost</code>。但 planner 選計畫的順序是反過來的：它先估「這個條件會回傳幾列」（selectivity × 表列數），再用估計列數去算每種計畫的 cost。<strong>估計列數錯一個數量級，後面所有 cost 比較都是在錯誤的前提下做的</strong>——該用 index scan 的選了 seq scan、該用 hash join 的選了 nested loop，都是這麼來的。</p>
+<p>估計列數的原料就是統計資訊：<code>ANALYZE</code> 抽樣後寫進 <code>pg_statistic</code>、透過 <code>pg_stats</code> view 讀出來的那一組數字。站內的 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a> 把「預估 rows vs 實際 rows 差 10～1000 倍」列為最重要的訊號；本文把那條訊號背後的機制拆開：統計資訊到底存了什麼、planner 怎麼用、什麼時候它必然估錯、以及 extended statistics 能補哪一塊、補不了哪一塊。</p>
+<p>先講結論：</p>
+<ul>
+<li><strong>統計資訊是抽樣估計，不是計數。</strong> <code>ANALYZE</code> 預設只抽約 <code>300 × statistics_target</code> 列（預設 target 100，即約 30,000 列），表再大也一樣。稀有值在樣本裡可能根本沒出現。</li>
+<li><strong>單欄統計有五件套</strong>：<code>null_frac</code>、<code>n_distinct</code>、MCV（most common values）清單、histogram、correlation。等值查詢靠 MCV 與 <code>n_distinct</code>，範圍查詢靠 histogram，index scan 的 cost 還要乘 correlation。</li>
+<li><strong>多欄條件預設假設彼此獨立</strong>，selectivity 直接相乘。欄位相關時（city 與 zipcode、status 與 created_at）估計可以差兩個數量級，這是 extended statistics 存在的理由。</li>
+<li><strong>調高 statistics target 不是免費的</strong>：<code>ANALYZE</code> 更慢、<code>pg_statistic</code> 更大、planner 每次規劃要處理的清單更長。正確做法是只對出問題的欄位調。</li>
+</ul>
+<h2 id="一、ANALYZE-實際做了什麼：抽樣，不是全表掃描"><a href="#一、ANALYZE-實際做了什麼：抽樣，不是全表掃描" class="headerlink" title="一、ANALYZE 實際做了什麼：抽樣，不是全表掃描"></a>一、ANALYZE 實際做了什麼：抽樣，不是全表掃描</h2><p><code>ANALYZE</code> 收集表內容的統計資訊存入 <code>pg_statistic</code>（官方文件 ANALYZE 章節）。三個機制細節決定了它的行為邊界：</p>
+<p><strong>抽樣大小由最大的 statistics target 決定。</strong> 每欄的 target 預設來自 <code>default_statistics_target</code>（預設 100），可用 <code>ALTER TABLE ... ALTER COLUMN ... SET STATISTICS</code> 逐欄覆寫。target 同時是 MCV 清單的最大長度與 histogram 的最大 bin 數。樣本列數約為 <code>300 × 最大 target</code>——所以只要有一欄被調到 1000，整張表的 <code>ANALYZE</code> 就抽約 300,000 列，其他欄也跟著變慢。這是「只調一欄、整表 ANALYZE 變慢」的原因。</p>
+<p><strong>表層級的列數也是估計。</strong> <code>pg_class.reltuples</code> 與 <code>relpages</code> 不是即時更新的，由 <code>VACUUM</code>、<code>ANALYZE</code>、<code>CREATE INDEX</code> 等指令更新；獨立的 <code>ANALYZE</code>（非 <code>VACUUM ANALYZE</code>）因為只讀樣本，<code>reltuples</code> 是外推估計。大量匯入後還沒跑 <code>ANALYZE</code> 的表，planner 眼中的列數可能還停留在匯入前——這是「剛匯入完查詢計畫全錯、過一陣子自己好了」的典型成因（autovacuum 的 autoanalyze 最終會補上）。</p>
+<p><strong>鎖很輕，但不是零成本。</strong> <code>ANALYZE</code> 只取 <code>SHARE UPDATE EXCLUSIVE</code> 鎖，不擋讀寫；代價在 I&#x2F;O 與 CPU：抽樣要跳讀隨機 page，extended statistics 與 expression 統計還要對樣本逐列求值。</p>
+<p>判讀現況先看這三個地方：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 表層級：planner 以為這張表有幾列、多大</span></span><br><span class="line"><span class="keyword">SELECT</span> relname, reltuples::<span class="type">bigint</span> <span class="keyword">AS</span> est_rows, relpages</span><br><span class="line"><span class="keyword">FROM</span> pg_class</span><br><span class="line"><span class="keyword">WHERE</span> relname <span class="operator">=</span> <span class="string">&#x27;orders&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 上次 ANALYZE 是什麼時候、autoanalyze 有沒有在跑</span></span><br><span class="line"><span class="keyword">SELECT</span> relname, last_analyze, last_autoanalyze,</span><br><span class="line">       analyze_count, autoanalyze_count, n_mod_since_analyze</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_user_tables</span><br><span class="line"><span class="keyword">WHERE</span> relname <span class="operator">=</span> <span class="string">&#x27;orders&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 欄位層級統計（pg_stats 只顯示有權限讀的表）</span></span><br><span class="line"><span class="keyword">SELECT</span> attname, null_frac, n_distinct, correlation</span><br><span class="line"><span class="keyword">FROM</span> pg_stats</span><br><span class="line"><span class="keyword">WHERE</span> tablename <span class="operator">=</span> <span class="string">&#x27;orders&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p><code>n_mod_since_analyze</code> 很大而 <code>last_autoanalyze</code> 很舊，代表 autoanalyze 跟不上寫入速度或被關掉——先修這個，再談其他調校。</p>
+<h2 id="二、五件套：每個數字餵給哪種估計"><a href="#二、五件套：每個數字餵給哪種估計" class="headerlink" title="二、五件套：每個數字餵給哪種估計"></a>二、五件套：每個數字餵給哪種估計</h2><p><code>pg_stats</code> 每欄一列，核心欄位與用途如下（官方文件 Planner Statistics 章節）：</p>
+<table>
+<thead>
+<tr>
+<th>欄位</th>
+<th>內容</th>
+<th>planner 用在哪</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>null_frac</code></td>
+<td>NULL 佔比</td>
+<td><code>IS NULL</code> &#x2F; <code>IS NOT NULL</code> 的 selectivity</td>
+</tr>
+<tr>
+<td><code>n_distinct</code></td>
+<td>distinct 值個數估計</td>
+<td>等值查詢（值不在 MCV 時）、GROUP BY 列數估計</td>
+</tr>
+<tr>
+<td><code>most_common_vals</code> &#x2F; <code>most_common_freqs</code></td>
+<td>最常見的值與其頻率</td>
+<td>等值查詢命中清單時直接用頻率</td>
+</tr>
+<tr>
+<td><code>histogram_bounds</code></td>
+<td>等頻率分桶的邊界值</td>
+<td>範圍查詢（<code>&lt;</code>、<code>&gt;</code>、<code>BETWEEN</code>）內插</td>
+</tr>
+<tr>
+<td><code>correlation</code></td>
+<td>物理順序與邏輯順序的相關係數（-1～1）</td>
+<td>index scan 的隨機 I&#x2F;O cost 估計</td>
+</tr>
+</tbody></table>
+<p>幾個容易讀錯的地方：</p>
+<p><strong><code>n_distinct</code> 為負數是比例，不是錯誤。</strong> 大於 0 是估計的 distinct 個數；小於 0 表示「distinct 數 ÷ 總列數」的負值，用在 <code>ANALYZE</code> 認為 distinct 數會隨表成長的欄位。例如 <code>-1</code> 是唯一欄，<code>-0.5</code> 表示約一半列是 distinct。判讀時先看正負號再看大小。</p>
+<p><strong>MCV 是偏斜分佈的救星，也是盲區的來源。</strong> <code>status</code> 欄 99% 是 <code>&#39;done&#39;</code>、1% 是 <code>&#39;pending&#39;</code> 時，MCV 讓 <code>WHERE status = &#39;pending&#39;</code> 的估計接近真實，而不是用 <code>1 / n_distinct</code> 平均掉。但 MCV 清單長度受 target 限制（預設最多 100 個值），且值必須在樣本裡出現夠多次才進得去——真正稀有但業務上關鍵的值（例如某個大客戶的 tenant_id）可能不在清單裡，估計就退回平均假設。</p>
+<p><strong>Histogram 排除 MCV 的值，且只做等頻率分桶。</strong> <code>histogram_bounds</code> 是把「非 MCV 的值」切成每個 bin 列數約相等的邊界。範圍查詢落在 bin 內部時 planner 用線性內插；分佈在 bin 內高度不均（例如時間欄位最近一週爆量）時，內插誤差就大。Histogram 也只存在於有排序意義的型別上。</p>
+<p><strong>Correlation 決定 index scan 貴不貴。</strong> 值接近 1 表示列的物理順序與欄位順序一致（典型是依時間 append 的表查 <code>created_at</code>），index scan 幾乎是循序讀；接近 0 表示完全打散，每回傳一列可能跳一個 page，planner 會把 index scan 的 cost 算得很貴而偏好 seq scan 或 bitmap scan。大量 UPDATE 把列打散後 correlation 下降，是「同一查詢慢慢變慢、REINDEX 也沒用」的原因之一——問題在 heap 的物理順序，要靠 <code>CLUSTER</code> 或重建表（見 <a href="/postgresql-19-repack-concurrently/">PostgreSQL 19 REPACK</a> 的表重寫代價討論）。</p>
+<h2 id="三、估計為什麼錯：四種典型失效模式"><a href="#三、估計為什麼錯：四種典型失效模式" class="headerlink" title="三、估計為什麼錯：四種典型失效模式"></a>三、估計為什麼錯：四種典型失效模式</h2><p>把失效模式分類，才知道該修哪一層：</p>
+<ol>
+<li><strong>統計過期。</strong> 資料分佈已變、統計還停在上次 <code>ANALYZE</code>。症狀：估計與實際差固定倍數，且最近有大量寫入或分佈突變。修法：手動 <code>ANALYZE</code> 驗證，長期靠調整 autoanalyze 門檻（<code>autovacuum_analyze_scale_factor</code> 預設 0.1，大表 10% 才觸發可能太遲）。</li>
+<li><strong>抽樣盲區。</strong> 稀有值不在樣本或進不了 MCV。症狀：查常見值估計準、查稀有值估計差很多。修法：只對該欄調高 statistics target 後重新 <code>ANALYZE</code>。</li>
+<li><strong>欄位相關、獨立假設破功。</strong> 多欄 AND 條件的 selectivity 被直接相乘。症狀：單欄條件估計都準，合起來差一兩個數量級。修法：extended statistics（下一節）。</li>
+<li><strong>planner 根本沒有統計可用。</strong> 表達式條件（<code>WHERE lower(email) = ...</code>）在沒有 expression 統計或 expression index 時，planner 只能用預設 selectivity 猜。症狀：估計列數是整齊的預設比例。修法：建 expression index（index 本身會收集該表達式的統計）或 expression extended statistics。</li>
+</ol>
+<p>注意第 4 種與 <a href="/postgresql-18-async-io-skip-scan-deep-dive/">PostgreSQL 18 AIO 與 Skip Scan 深度解析</a> 的關係：skip scan 是否划算取決於前導欄 distinct 數的估計，統計不準時 planner 對 skip scan 的成本判斷也會跟著歪。</p>
+<h2 id="四、Extended-statistics：補多欄相關，補不了-join"><a href="#四、Extended-statistics：補多欄相關，補不了-join" class="headerlink" title="四、Extended statistics：補多欄相關，補不了 join"></a>四、Extended statistics：補多欄相關，補不了 join</h2><p><code>CREATE STATISTICS</code> 建立的 extended statistics 有三種 multivariate 類型（官方文件 CREATE STATISTICS 章節），省略類型時三種全建：</p>
+<table>
+<thead>
+<tr>
+<th>類型</th>
+<th>記錄什麼</th>
+<th>修哪種估計</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>dependencies</code></td>
+<td>欄位間的函數相依程度（如 zipcode 決定 city）</td>
+<td>多欄等值 AND 的 selectivity</td>
+</tr>
+<tr>
+<td><code>ndistinct</code></td>
+<td>多欄組合的 distinct 數</td>
+<td>多欄 <code>GROUP BY</code> 的列數估計</td>
+</tr>
+<tr>
+<td><code>mcv</code></td>
+<td>多欄值組合的 MCV 清單與頻率</td>
+<td>常見組合的等值&#x2F;範圍估計，含不存在組合的上界</td>
+</tr>
+</tbody></table>
+<p>另外還有單一 expression 的形式 <code>CREATE STATISTICS ON (expression) FROM table</code>，給表達式條件一份自己的統計。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- city 與 zipcode 高度相關：單欄統計會把 selectivity 乘兩次</span></span><br><span class="line"><span class="keyword">CREATE</span> STATISTICS orders_city_zip_stats (dependencies, mcv)</span><br><span class="line">    <span class="keyword">ON</span> city, zipcode <span class="keyword">FROM</span> orders;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 建完必須 ANALYZE 才有資料</span></span><br><span class="line">ANALYZE orders;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 查已建的 extended statistics</span></span><br><span class="line"><span class="keyword">SELECT</span> stxname, stxkind</span><br><span class="line"><span class="keyword">FROM</span> pg_statistic_ext</span><br><span class="line"><span class="keyword">WHERE</span> stxrelid <span class="operator">=</span> <span class="string">&#x27;orders&#x27;</span>::regclass;</span><br></pre></td></tr></table></figure>
+
+<p>兩個邊界要先講清楚，免得建了沒用還以為是 bug：</p>
+<ul>
+<li><strong>Extended statistics 目前不用於 join 的 selectivity 估計</strong>（官方文件明載）。它修的是同一張表內多欄條件與 GROUP BY，join 估計錯要從 join 欄位的單欄統計與資料分佈下手。</li>
+<li><strong>它跟著 <code>ANALYZE</code> 更新、也吃抽樣誤差。</strong> 組合數很多時（例如三欄各 1000 種值），樣本覆蓋不了組合空間，MCV 清單只能涵蓋最常見的組合；這時 dependencies 通常比 mcv 更划算。</li>
+</ul>
+<h2 id="五、可重現實驗：親手製造一次估計錯誤再修好"><a href="#五、可重現實驗：親手製造一次估計錯誤再修好" class="headerlink" title="五、可重現實驗：親手製造一次估計錯誤再修好"></a>五、可重現實驗：親手製造一次估計錯誤再修好</h2><p>以下腳本在測試庫跑即可，重點看每一步 <code>EXPLAIN</code> 的估計列數如何變化；本文不附實測數字，請以你環境的輸出為準。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br><span class="line">25</span><br><span class="line">26</span><br><span class="line">27</span><br><span class="line">28</span><br><span class="line">29</span><br><span class="line">30</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE TABLE</span> stats_demo (city text, zipcode text, status text);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- city 與 zipcode 完全相關；status 高度偏斜</span></span><br><span class="line"><span class="keyword">INSERT INTO</span> stats_demo</span><br><span class="line"><span class="keyword">SELECT</span> <span class="keyword">CASE</span> <span class="keyword">WHEN</span> g <span class="operator">%</span> <span class="number">2</span> <span class="operator">=</span> <span class="number">0</span> <span class="keyword">THEN</span> <span class="string">&#x27;Taipei&#x27;</span> <span class="keyword">ELSE</span> <span class="string">&#x27;Kaohsiung&#x27;</span> <span class="keyword">END</span>,</span><br><span class="line">       <span class="keyword">CASE</span> <span class="keyword">WHEN</span> g <span class="operator">%</span> <span class="number">2</span> <span class="operator">=</span> <span class="number">0</span> <span class="keyword">THEN</span> <span class="string">&#x27;100&#x27;</span>    <span class="keyword">ELSE</span> <span class="string">&#x27;800&#x27;</span>       <span class="keyword">END</span>,</span><br><span class="line">       <span class="keyword">CASE</span> <span class="keyword">WHEN</span> g <span class="operator">%</span> <span class="number">100</span> <span class="operator">=</span> <span class="number">0</span> <span class="keyword">THEN</span> <span class="string">&#x27;pending&#x27;</span> <span class="keyword">ELSE</span> <span class="string">&#x27;done&#x27;</span> <span class="keyword">END</span></span><br><span class="line"><span class="keyword">FROM</span> generate_series(<span class="number">1</span>, <span class="number">200000</span>) <span class="keyword">AS</span> g;</span><br><span class="line"></span><br><span class="line">ANALYZE stats_demo;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 單欄：估計應接近真實（pending 約 1%）</span></span><br><span class="line">EXPLAIN <span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> stats_demo <span class="keyword">WHERE</span> status <span class="operator">=</span> <span class="string">&#x27;pending&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 多欄相關：Taipei 且 100 實際約 50%，</span></span><br><span class="line"><span class="comment">-- 獨立假設會估成 50% × 50% = 25%</span></span><br><span class="line">EXPLAIN <span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> stats_demo</span><br><span class="line"><span class="keyword">WHERE</span> city <span class="operator">=</span> <span class="string">&#x27;Taipei&#x27;</span> <span class="keyword">AND</span> zipcode <span class="operator">=</span> <span class="string">&#x27;100&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 建 extended statistics 後再估一次</span></span><br><span class="line"><span class="keyword">CREATE</span> STATISTICS stats_demo_city_zip (dependencies, mcv)</span><br><span class="line">    <span class="keyword">ON</span> city, zipcode <span class="keyword">FROM</span> stats_demo;</span><br><span class="line">ANALYZE stats_demo;</span><br><span class="line"></span><br><span class="line">EXPLAIN <span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> stats_demo</span><br><span class="line"><span class="keyword">WHERE</span> city <span class="operator">=</span> <span class="string">&#x27;Taipei&#x27;</span> <span class="keyword">AND</span> zipcode <span class="operator">=</span> <span class="string">&#x27;100&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 看 planner 實際用的原料</span></span><br><span class="line"><span class="keyword">SELECT</span> attname, n_distinct, most_common_vals, most_common_freqs</span><br><span class="line"><span class="keyword">FROM</span> pg_stats <span class="keyword">WHERE</span> tablename <span class="operator">=</span> <span class="string">&#x27;stats_demo&#x27;</span>;</span><br></pre></td></tr></table></figure>
+
+<p>判讀順序：先確認單欄估計準不準（不準是統計過期或抽樣問題），再看多欄組合（單欄準、組合不準才是 extended statistics 的場景）。順序反了，會建一堆沒用的 statistics 物件。</p>
+<p>調高單欄 target 的正確姿勢：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 只調出問題的欄位，不要全域調 default_statistics_target</span></span><br><span class="line"><span class="keyword">ALTER TABLE</span> orders <span class="keyword">ALTER</span> <span class="keyword">COLUMN</span> tenant_id <span class="keyword">SET</span> STATISTICS <span class="number">500</span>;</span><br><span class="line">ANALYZE orders;</span><br></pre></td></tr></table></figure>
+
+<p>代價要算進去：target 500 意味著該欄 MCV 與 histogram 最多 500 項，且因為樣本大小由最大 target 決定，這張表的 <code>ANALYZE</code> 抽樣從約 30,000 列變約 150,000 列。寬表、欄位多的表全域調高 target，<code>ANALYZE</code> 時間與 <code>pg_statistic</code> 體積會一起膨脹，planner 規劃時間也會變長——這是拿規劃時間換估計精度，只在估計錯誤真的造成計畫錯誤時才值得。</p>
+<h2 id="六、實務檢查清單"><a href="#六、實務檢查清單" class="headerlink" title="六、實務檢查清單"></a>六、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> <code>EXPLAIN (ANALYZE, BUFFERS)</code> 先比估計 rows 與實際 rows；差 10 倍以上先查統計，不要先加 index 或調 cost 參數（流程見 <a href="/postgresql-performance-troubleshooting-playbook/">效能調校實戰</a>）。</li>
+<li><input disabled="" type="checkbox"> 查 <code>pg_stat_user_tables</code> 的 <code>last_autoanalyze</code> 與 <code>n_mod_since_analyze</code>，確認 autoanalyze 跟得上寫入；大表考慮調低 <code>autovacuum_analyze_scale_factor</code> 或逐表設定。</li>
+<li><input disabled="" type="checkbox"> 查 <code>pg_stats</code>：查詢值在不在 <code>most_common_vals</code>、<code>n_distinct</code> 正負號是否符合預期、histogram 邊界是否涵蓋查詢範圍。</li>
+<li><input disabled="" type="checkbox"> index scan 被棄用時看 <code>correlation</code>：接近 0 是物理順序問題，REINDEX 修不好。</li>
+<li><input disabled="" type="checkbox"> 單欄準、多欄組合不準 → 建 <code>dependencies</code>&#x2F;<code>mcv</code> extended statistics 並 <code>ANALYZE</code>；join 估計錯不要指望它。</li>
+<li><input disabled="" type="checkbox"> 表達式條件估計是預設猜測 → expression index 或 expression statistics 二選一。</li>
+<li><input disabled="" type="checkbox"> 只對出問題的欄位 <code>SET STATISTICS</code>，調完重新 <code>ANALYZE</code> 並比較估計與規劃時間，不要全域調高 <code>default_statistics_target</code>。</li>
+<li><input disabled="" type="checkbox"> 大量匯入或分佈突變後手動 <code>ANALYZE</code>，不要等 autoanalyze 的門檻。</li>
+</ul>
+<p>統計資訊是 planner 的眼睛：index、cost 參數、平行度都是在它給的列數估計上做決策。先確認眼睛看得準，再談其他調校——順序對了，很多「planner 很笨」的案例會自己消失。更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>；index 本體的空間管理見 <a href="/postgresql-btree-deduplication-index-bloat-deep-dive/">B-tree 去重與 Index Bloat 深度解析</a>。</p>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/sql-analyze.html">PostgreSQL 18 Documentation — ANALYZE</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/planner-stats.html">PostgreSQL 18 Documentation — Planner Statistics</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/sql-createstatistics.html">PostgreSQL 18 Documentation — CREATE STATISTICS</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/view-pg-stats.html">PostgreSQL 18 Documentation — pg_stats</a></li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/">https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-btree-deduplication-index-bloat-deep-dive/" rel="bookmark">PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價</a></div>
+        <div class="popular-posts-excerpt"><p>低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-shared-buffers-clock-sweep-deep-dive/" rel="bookmark">PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？</a></div>
+        <div class="popular-posts-excerpt"><p>shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache/pg_stat_io 判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-snapshot-xmin-horizon-deep-dive/" rel="bookmark">PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？</a></div>
+        <div class="popular-posts-excerpt"><p>Snapshot 不是資料副本，而是 xmin/xmax/xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-checkpoint-full-page-writes-wal-amplification/" rel="bookmark">PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？</a></div>
+        <div class="popular-posts-excerpt"><p>Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal/pg_stat_checkpointer 的判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
+        <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/map-theory/" rel="bookmark">資料庫查詢核心概念-地圖理論</a></div>
+        <div class="popular-posts-excerpt"><p>深入理解資料庫查詢優化器運作原理：用地圖理論解析 PostgreSQL 執行計畫生成機制，從 Parser、Planner 到 Executor，掌握統計資訊與成本估算，優化 SQL 查詢效能</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-migrator-online-postgresql-migration/" rel="bookmark">pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</a></div>
+        <div class="popular-posts-excerpt"><p>pg_dbmigrator is a Rust CLI for PostgreSQL migration: offline dump/restore, near-zero-downtime online mode via logical replication, and a read-only verify mode. Hands-on guide.</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance/" rel="tag"># Performance</a>
+              <a href="/tags/Internals/" rel="tag"># Internals</a>
+              <a href="/tags/Planner/" rel="tag"># Planner</a>
+              <a href="/tags/Statistics/" rel="tag"># Statistics</a>
+              <a href="/tags/ANALYZE/" rel="tag"># ANALYZE</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-btree-deduplication-index-bloat-deep-dive/" rel="prev" title="PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價">
+      <i class="fa fa-chevron-left"></i> PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9Aindex-%E6%98%8E%E6%98%8E%E5%AD%98%E5%9C%A8%EF%BC%8Cplanner-%E5%8D%BB%E9%81%B8%E4%BA%86-seq-scan"><span class="nav-number">1.</span> <span class="nav-text">前言：index 明明存在，planner 卻選了 seq scan</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81ANALYZE-%E5%AF%A6%E9%9A%9B%E5%81%9A%E4%BA%86%E4%BB%80%E9%BA%BC%EF%BC%9A%E6%8A%BD%E6%A8%A3%EF%BC%8C%E4%B8%8D%E6%98%AF%E5%85%A8%E8%A1%A8%E6%8E%83%E6%8F%8F"><span class="nav-number">2.</span> <span class="nav-text">一、ANALYZE 實際做了什麼：抽樣，不是全表掃描</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81%E4%BA%94%E4%BB%B6%E5%A5%97%EF%BC%9A%E6%AF%8F%E5%80%8B%E6%95%B8%E5%AD%97%E9%A4%B5%E7%B5%A6%E5%93%AA%E7%A8%AE%E4%BC%B0%E8%A8%88"><span class="nav-number">3.</span> <span class="nav-text">二、五件套：每個數字餵給哪種估計</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81%E4%BC%B0%E8%A8%88%E7%82%BA%E4%BB%80%E9%BA%BC%E9%8C%AF%EF%BC%9A%E5%9B%9B%E7%A8%AE%E5%85%B8%E5%9E%8B%E5%A4%B1%E6%95%88%E6%A8%A1%E5%BC%8F"><span class="nav-number">4.</span> <span class="nav-text">三、估計為什麼錯：四種典型失效模式</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81Extended-statistics%EF%BC%9A%E8%A3%9C%E5%A4%9A%E6%AC%84%E7%9B%B8%E9%97%9C%EF%BC%8C%E8%A3%9C%E4%B8%8D%E4%BA%86-join"><span class="nav-number">5.</span> <span class="nav-text">四、Extended statistics：補多欄相關，補不了 join</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E5%AF%A6%E9%A9%97%EF%BC%9A%E8%A6%AA%E6%89%8B%E8%A3%BD%E9%80%A0%E4%B8%80%E6%AC%A1%E4%BC%B0%E8%A8%88%E9%8C%AF%E8%AA%A4%E5%86%8D%E4%BF%AE%E5%A5%BD"><span class="nav-number">6.</span> <span class="nav-text">五、可重現實驗：親手製造一次估計錯誤再修好</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">7.</span> <span class="nav-text">六、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">8.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">153</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">83</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">175</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">912k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">13:49</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/";
+    this.page.identifier = "postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/";
+    this.page.title = "PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
