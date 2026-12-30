@@ -1,0 +1,844 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="一個 ALTER TABLE 等不到鎖，後面的 SELECT 卻全部卡住——這不是 bug，是 lock queue 的公平性。本文拆 8 種 table lock mode、4 種 row lock、wait queue 的 soft block、deadlock 偵測與 pg_locks 判讀，附三 session 可重現實驗。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="一個 ALTER TABLE 等不到鎖，後面的 SELECT 卻全部卡住——這不是 bug，是 lock queue 的公平性。本文拆 8 種 table lock mode、4 種 row lock、wait queue 的 soft block、deadlock 偵測與 pg_locks 判讀，附三 session 可重現實驗。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-lock-manager-deadlock-pg-locks-deep-dive.png">
+<meta property="article:published_time" content="2026-12-30T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-30T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Deadlock">
+<meta property="article:tag" content="Internals">
+<meta property="article:tag" content="Locking">
+<meta property="article:tag" content="Performance">
+<meta property="article:tag" content="PostgreSQL">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-lock-manager-deadlock-pg-locks-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？ | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,lock manager,pg_locks,pg_blocking_pids,deadlock,deadlock_timeout,lock_timeout,ACCESS EXCLUSIVE,ALTER TABLE,FOR UPDATE,SKIP LOCKED,advisory lock,lock wait queue">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/"},"headline":"PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？","description":"一個 ALTER TABLE 等不到鎖，後面的 SELECT 卻全部卡住——這不是 bug，是 lock queue 的公平性。本文拆 8 種 table lock mode、4 種 row lock、wait queue 的 soft block、deadlock 偵測與 pg_locks 判讀，附三 session 可重現實驗。","datePublished":"2026-12-30T01:16:00.000Z","dateModified":"2026-12-30T01:16:00.000Z","wordCount":3828,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,lock manager,pg_locks,pg_blocking_pids,deadlock,deadlock_timeout,lock_timeout,ACCESS EXCLUSIVE,ALTER TABLE,FOR UPDATE,SKIP LOCKED,advisory lock,lock wait queue","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-lock-manager-deadlock-pg-locks-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Internals","item":"https://isdaniel.github.io/categories/PostgreSQL/Internals/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？","item":"https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">177</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">83</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">154</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-30 09:16:00" datetime="2026-12-30T09:16:00+08:00">2026-12-30</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Internals/" rel="index"><span>Internals</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-lock-manager-deadlock-pg-locks-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-lock-manager-deadlock-pg-locks-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>8.6k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>8 分鐘</span>
+            </span>
+            <div class="post-description">一個 ALTER TABLE 等不到鎖，後面的 SELECT 卻全部卡住——這不是 bug，是 lock queue 的公平性。本文拆 8 種 table lock mode、4 種 row lock、wait queue 的 soft block、deadlock 偵測與 pg_locks 判讀，附三 session 可重現實驗。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-lock-manager-deadlock-pg-locks-deep-dive.png">
+        </div>
+        <h2 id="前言：一支-DDL，整張表停擺"><a href="#前言：一支-DDL，整張表停擺" class="headerlink" title="前言：一支 DDL，整張表停擺"></a>前言：一支 DDL，整張表停擺</h2><p>線上事故裡有一幕很經典：有人在尖峰時段跑了一支看似無害的 <code>ALTER TABLE ... ADD COLUMN</code>，它自己卡住不動，接著監控上那張表的所有查詢——包括最單純的 <code>SELECT</code>——全部開始排隊，連線數一路往上衝。事後覆盤才發現，擋路的只是一個開了很久還沒 commit 的交易；而真正把「一支 DDL 等待」放大成「全站停擺」的，是 lock manager 的等待佇列（wait queue）設計。</p>
+<p>站內的 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a> 把 lock wait 列為 wait event 排查的一類；<a href="/postgresql-snapshot-xmin-horizon-deep-dive/">Snapshot 與 xmin Horizon 深度解析</a> 講了 idle in transaction 如何擋住 VACUUM。本文補上第三面：<strong>鎖本身的機制</strong>——誰跟誰衝突、佇列為什麼這樣排、deadlock 怎麼被偵測與犧牲誰、以及 <code>pg_locks</code> 該怎麼讀才不會誤判。</p>
+<p>先講結論：</p>
+<ul>
+<li><strong>Table lock 有 8 種 mode，名字會騙人</strong>：<code>ROW SHARE</code>、<code>ROW EXCLUSIVE</code> 都是 table-level lock，歷史命名而已。判斷衝突只看 conflict matrix，不看名字。</li>
+<li><strong>等待佇列是公平的，代價是 convoy</strong>：一支等待中的 <code>ACCESS EXCLUSIVE</code> 會擋住後來所有與它衝突的請求，即使那些請求與目前的持有者完全相容。這是刻意的防飢餓設計，也是 DDL 事故的放大器。</li>
+<li><strong>Row lock 不進 lock table</strong>：它寫在 tuple header 的 <code>xmax</code> 與 infomask bits 裡，所以鎖一百萬列不會爆 shared memory；<code>pg_locks</code> 裡看到的等待者等的是「交易」，不是「列」。</li>
+<li><strong>Deadlock 不是即時偵測</strong>：backend 等超過 <code>deadlock_timeout</code>（預設 1 秒）才檢查 wait-for graph 有沒有環，有環就 abort 自己。犧牲者不是隨機抽的，是「誰的計時器先到、誰檢查、誰死」。</li>
+</ul>
+<h2 id="一、8-種-table-lock-mode：只看衝突表"><a href="#一、8-種-table-lock-mode：只看衝突表" class="headerlink" title="一、8 種 table lock mode：只看衝突表"></a>一、8 種 table lock mode：只看衝突表</h2><p>每個 statement 都會先對碰到的表取 table-level lock，不需要你寫 <code>LOCK</code>。官方文件 Explicit Locking 章節列了 8 種 mode 與各自的衝突對象，整理成實務上夠用的版本：</p>
+<table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>典型來源</th>
+<th>與誰衝突</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>ACCESS SHARE</code></td>
+<td><code>SELECT</code></td>
+<td>只有 <code>ACCESS EXCLUSIVE</code></td>
+</tr>
+<tr>
+<td><code>ROW SHARE</code></td>
+<td><code>SELECT ... FOR UPDATE/SHARE</code> 等</td>
+<td><code>EXCLUSIVE</code>、<code>ACCESS EXCLUSIVE</code></td>
+</tr>
+<tr>
+<td><code>ROW EXCLUSIVE</code></td>
+<td><code>INSERT</code>&#x2F;<code>UPDATE</code>&#x2F;<code>DELETE</code>&#x2F;<code>MERGE</code></td>
+<td><code>SHARE</code> 以上（不含 <code>SHARE UPDATE EXCLUSIVE</code>）</td>
+</tr>
+<tr>
+<td><code>SHARE UPDATE EXCLUSIVE</code></td>
+<td><code>VACUUM</code>（非 FULL）、<code>ANALYZE</code>、<code>CREATE INDEX CONCURRENTLY</code></td>
+<td>自己與 <code>SHARE</code> 以上</td>
+</tr>
+<tr>
+<td><code>SHARE</code></td>
+<td><code>CREATE INDEX</code>（非 CONCURRENTLY）</td>
+<td><code>ROW EXCLUSIVE</code>、<code>SHARE UPDATE EXCLUSIVE</code>、<code>SHARE ROW EXCLUSIVE</code> 以上</td>
+</tr>
+<tr>
+<td><code>SHARE ROW EXCLUSIVE</code></td>
+<td><code>CREATE TRIGGER</code>、部分 <code>ALTER TABLE</code></td>
+<td><code>ROW EXCLUSIVE</code> 以上，含自己</td>
+</tr>
+<tr>
+<td><code>EXCLUSIVE</code></td>
+<td><code>REFRESH MATERIALIZED VIEW CONCURRENTLY</code></td>
+<td>除了 <code>ACCESS SHARE</code> 以外全部</td>
+</tr>
+<tr>
+<td><code>ACCESS EXCLUSIVE</code></td>
+<td><code>DROP</code>&#x2F;<code>TRUNCATE</code>&#x2F;<code>VACUUM FULL</code>&#x2F;<code>CLUSTER</code>&#x2F;<code>REINDEX</code>、多數 <code>ALTER TABLE</code>、<code>LOCK TABLE</code>（預設）</td>
+<td>全部，含 <code>SELECT</code></td>
+</tr>
+</tbody></table>
+<p>三個推論直接從表上讀出來：</p>
+<ol>
+<li><strong>讀寫不互擋</strong>：<code>ACCESS SHARE</code> 與 <code>ROW EXCLUSIVE</code> 不衝突，這是 MVCC 之外、lock 層級的並行基礎。能擋住純 <code>SELECT</code> 的只有 <code>ACCESS EXCLUSIVE</code> 一種。</li>
+<li><strong><code>SHARE UPDATE EXCLUSIVE</code> 與自己衝突</strong>：所以同一張表同時只能跑一個 <code>VACUUM</code>&#x2F;<code>ANALYZE</code>&#x2F;<code>CREATE INDEX CONCURRENTLY</code>，但它們不擋一般讀寫。這也是 <a href="/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/">Planner 統計資訊深度解析</a> 裡 <code>ANALYZE</code>「鎖很輕」的完整定義。</li>
+<li><strong><code>CREATE INDEX</code> 與 <code>CREATE INDEX CONCURRENTLY</code> 的差別就是 mode 差別</strong>：前者 <code>SHARE</code> 擋寫入、後者 <code>SHARE UPDATE EXCLUSIVE</code> 不擋，代價是掃描兩次、不能在交易區塊內執行、失敗會留下 invalid index（見 <a href="/postgresql-btree-deduplication-index-bloat-deep-dive/">B-tree 去重與 Index Bloat 深度解析</a> 的 REINDEX CONCURRENTLY 代價討論）。</li>
+</ol>
+<p>鎖的持有期間是<strong>整個交易</strong>，不是 statement。<code>BEGIN; SELECT ...;</code> 之後 session 就一直握著 <code>ACCESS SHARE</code>，哪怕它 idle 在那裡什麼都不做——這正是開頭事故的擋路者，也是它同時釘住 xmin horizon 的原因（見 Snapshot 篇）。<code>LOCK TABLE</code> 明確取的鎖同樣到交易結束才釋放，沒有「提早 unlock」這種操作。</p>
+<h2 id="二、Wait-queue-與-soft-block：公平的代價"><a href="#二、Wait-queue-與-soft-block：公平的代價" class="headerlink" title="二、Wait queue 與 soft block：公平的代價"></a>二、Wait queue 與 soft block：公平的代價</h2><p>Lock manager 在 shared memory 裡維護每個 lock object 的持有者與等待佇列。請求進來時若與現有持有者不衝突、且佇列前方沒有與它衝突的等待者，就直接 granted；否則排進佇列尾端等待。</p>
+<p>關鍵在第二個條件。假設順序是：</p>
+<ol>
+<li>Session A：<code>BEGIN; SELECT</code> —— 持有 <code>ACCESS SHARE</code>，長時間不 commit。</li>
+<li>Session B：<code>ALTER TABLE</code> —— 要 <code>ACCESS EXCLUSIVE</code>，與 A 衝突，進佇列等待。</li>
+<li>Session C：新的 <code>SELECT</code> —— 要 <code>ACCESS SHARE</code>，與 A 相容，但與佇列前方的 B 衝突，<strong>必須排在 B 後面</strong>。</li>
+</ol>
+<p>C 被一個「還沒拿到鎖的人」擋住，官方文件在 <code>pg_blocking_pids()</code> 的說明裡稱這種情況為 <strong>soft block</strong>。為什麼這樣設計？如果讓 C 插隊，源源不絕的 <code>SELECT</code> 可以讓 B 永遠等不到——佇列公平性是防 DDL 飢餓的機制。代價就是 convoy effect：一支等不到的 DDL 把後面所有流量變成排隊，連線池被等待中的 backend 佔滿，事故範圍從一張表擴散到整個應用。</p>
+<p>防禦手段只有一個方向：<strong>不要讓 DDL 無限期排隊</strong>。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- migration session 先設 lock_timeout，等不到就失敗重試，</span></span><br><span class="line"><span class="comment">-- 而不是站在佇列最前面擋住所有人</span></span><br><span class="line"><span class="keyword">SET</span> lock_timeout <span class="operator">=</span> <span class="string">&#x27;2s&#x27;</span>;</span><br><span class="line"><span class="keyword">ALTER TABLE</span> orders <span class="keyword">ADD</span> <span class="keyword">COLUMN</span> note text;</span><br></pre></td></tr></table></figure>
+
+<p><code>lock_timeout</code> 到期會 abort 該 statement（SQLSTATE <code>55P03</code>），應用或 migration 工具重試即可。它與 <code>statement_timeout</code> 不同：後者限制 statement 總執行時間，會誤殺「拿到鎖之後跑很久」的合法操作；前者只限制「等鎖」的時間。DDL 兩者都該設，但 <code>lock_timeout</code> 是防 convoy 的那一個。注意 <code>lock_timeout</code> 也作用在 row lock 等待上，全域設太短會讓正常寫入尖峰變成錯誤風暴，正確做法是只在 migration &#x2F; DDL session 設定。</p>
+<h2 id="三、Row-lock：寫在-tuple-header，不在-shared-memory"><a href="#三、Row-lock：寫在-tuple-header，不在-shared-memory" class="headerlink" title="三、Row lock：寫在 tuple header，不在 shared memory"></a>三、Row lock：寫在 tuple header，不在 shared memory</h2><p>Row-level lock 有 4 種 mode，兩個軸：shared&#x2F;exclusive 與是否碰 key 欄位。</p>
+<table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>來源</th>
+<th>與誰衝突</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>FOR KEY SHARE</code></td>
+<td>外鍵檢查自動取</td>
+<td><code>FOR UPDATE</code></td>
+</tr>
+<tr>
+<td><code>FOR SHARE</code></td>
+<td><code>SELECT ... FOR SHARE</code></td>
+<td><code>FOR NO KEY UPDATE</code>、<code>FOR UPDATE</code></td>
+</tr>
+<tr>
+<td><code>FOR NO KEY UPDATE</code></td>
+<td><code>SELECT ... FOR NO KEY UPDATE</code>；<code>UPDATE</code> 未改 unique key 欄位時自動取</td>
+<td><code>FOR SHARE</code>、<code>FOR NO KEY UPDATE</code>、<code>FOR UPDATE</code></td>
+</tr>
+<tr>
+<td><code>FOR UPDATE</code></td>
+<td><code>SELECT ... FOR UPDATE</code>、<code>DELETE</code>；<code>UPDATE</code> 改了 unique key 欄位時自動取</td>
+<td>全部 4 種</td>
+</tr>
+</tbody></table>
+<p>中間兩種存在的理由是外鍵：子表插入時要確認父列存在，取 <code>FOR KEY SHARE</code>；父列被一般 <code>UPDATE</code>（沒改 key）時取 <code>FOR NO KEY UPDATE</code>，兩者不衝突，所以 FK 檢查不會擋住日常更新。只有真正改 key 或刪除父列才需要互斥。</p>
+<p>機制層面有三點決定了它的行為邊界：</p>
+<ul>
+<li><strong>鎖的記錄在列本身</strong>：tuple header 的 <code>xmax</code> 寫入鎖定者的 XID，infomask bits 標記鎖的種類；多個交易同時持有相容的 row lock 時，<code>xmax</code> 改放 MultiXact ID。所以鎖任意多列都不消耗 lock table，<code>max_locks_per_transaction</code> 管的是 table 等 object lock，不是 row lock。</li>
+<li><strong>等待者在 <code>pg_locks</code> 裡等的是交易</strong>：因為列上只有 XID，等待者實際上是等那個交易結束，<code>pg_locks</code> 顯示為 <code>locktype = &#39;transactionid&#39;</code> 的未 granted 請求。看到一堆 transactionid 等待不要去找「哪一列」，要找「哪個交易」。</li>
+<li><strong>讀取永遠不被 row lock 擋</strong>：普通 <code>SELECT</code> 走 MVCC 看舊版本，只有另一個寫入者或明確的 <code>FOR UPDATE</code> 類請求會等。</li>
+</ul>
+<p><code>NOWAIT</code> 與 <code>SKIP LOCKED</code> 是 row lock 的兩個逃生口：前者等不到立刻報錯（<code>55P03</code>），後者跳過被鎖的列。<code>SKIP LOCKED</code> 讓一張表變成多 worker 安全領取的 job queue，但官方文件提醒它回傳的是不一致的檢視，只適合 queue 這類「領到哪筆做哪筆」的場景，不適合一般查詢。</p>
+<p>一個常被忽略的放大器：<strong>外鍵的 referencing 欄位沒有 index</strong>。父列被刪除或改 key 時，PostgreSQL 要在子表找引用列並逐列取 <code>FOR KEY SHARE</code>；沒有 index 就是 seq scan 加大量 row lock，等待與 deadlock 機率一起上升。FK 欄位建 index 不只是查詢效能問題，也是鎖的範圍問題。</p>
+<h2 id="四、Deadlock：wait-for-graph-與「誰檢查誰死」"><a href="#四、Deadlock：wait-for-graph-與「誰檢查誰死」" class="headerlink" title="四、Deadlock：wait-for graph 與「誰檢查誰死」"></a>四、Deadlock：wait-for graph 與「誰檢查誰死」</h2><p>Blocking 是排隊，deadlock 是環：A 等 B、B 等 A，誰都無法前進。PostgreSQL 不在開始等待的瞬間檢查（檢查成本高），而是每個等待中的 backend 在等滿 <code>deadlock_timeout</code>（預設 1 秒）後，檢查 wait-for graph 是否成環；發現環時，<strong>執行檢查的那個交易 abort 自己</strong>（SQLSTATE <code>40P01</code>），環上其他交易得以繼續。</p>
+<p>由此可知三件事：</p>
+<ol>
+<li><strong>犧牲者不是隨機的</strong>，是計時器先到的那個。調小 <code>deadlock_timeout</code> 不會讓 deadlock 更快被「解決」多少，反而讓每個正常 lock wait 都付出檢查成本；它同時也是 <code>log_lock_waits</code> 的記錄門檻，排查期可暫時調小配合開 log。</li>
+<li><strong>應用必須能重試整個交易</strong>。Deadlock abort 的是整個交易不是單一 statement，重試邏輯要包在交易層級，且操作要 idempotent 或可安全重跑。</li>
+<li><strong>預防靠一致的取鎖順序</strong>。經典案例是兩支交易以相反順序 <code>UPDATE</code> 同兩列；修法是在所有路徑用相同順序取鎖，例如先 <code>SELECT ... ORDER BY id FOR UPDATE</code> 鎖定再更新。順序一致，環就不存在。</li>
+</ol>
+<p>Deadlock 的完整現場（兩個交易各自持有什麼、在等什麼、執行中的 statement）會寫進 server log，排查時先看 log 的 <code>DETAIL</code>，再對照應用程式的取鎖路徑，比事後猜測有效。</p>
+<h2 id="五、Advisory-lock：鎖一個數字，不是列"><a href="#五、Advisory-lock：鎖一個數字，不是列" class="headerlink" title="五、Advisory lock：鎖一個數字，不是列"></a>五、Advisory lock：鎖一個數字，不是列</h2><p>Advisory lock 是應用自訂的鎖，key 是 bigint 或兩個 int，語意完全由應用定義，常見用途是「同一個排程工作只跑一份」。兩種生命週期要分清：</p>
+<ul>
+<li><strong>Session-level</strong>（<code>pg_advisory_lock</code>）：持有到明確 <code>pg_advisory_unlock</code> 或 session 結束，<strong>rollback 不釋放</strong>，而且可重入（同一 session 重複取會累計次數，要 unlock 相同次數）。危險點在連線池：session 被還回 pool 後鎖還在，下一個借到連線的人以為自己是乾淨的。</li>
+<li><strong>Transaction-level</strong>（<code>pg_advisory_xact_lock</code>）：交易結束自動釋放，不可重入語意問題少得多。能用 xact 版就不要用 session 版。</li>
+</ul>
+<p><code>pg_try_advisory_lock</code> 是非阻塞版本，回傳 boolean，適合「搶不到就跳過」的排程互斥。Key 的命名空間是全 cluster 共用的，用 <code>hashtext(&#39;job-name&#39;)</code> 轉 key 要意識到 hash 碰撞會造成兩個不相干的工作互相擋路；重要工作用固定分配的 key 常數並記錄在案。</p>
+<h2 id="六、判讀工具：pg-locks-與-pg-blocking-pids"><a href="#六、判讀工具：pg-locks-與-pg-blocking-pids" class="headerlink" title="六、判讀工具：pg_locks 與 pg_blocking_pids"></a>六、判讀工具：pg_locks 與 pg_blocking_pids</h2><p>事故當下最需要的是一張「誰擋誰」的表。<code>pg_blocking_pids(pid)</code> 已正確處理 mode 衝突與 soft block（佇列前方等待者算擋路者），不要自己用 <code>pg_locks</code> self-join 猜：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 誰在等、被誰擋、等了多久</span></span><br><span class="line"><span class="keyword">SELECT</span> a.pid,</span><br><span class="line">       a.wait_event_type,</span><br><span class="line">       a.wait_event,</span><br><span class="line">       pg_blocking_pids(a.pid) <span class="keyword">AS</span> blocked_by,</span><br><span class="line">       now() <span class="operator">-</span> a.query_start <span class="keyword">AS</span> waiting_for,</span><br><span class="line">       a.state,</span><br><span class="line">       <span class="keyword">left</span>(a.query, <span class="number">80</span>) <span class="keyword">AS</span> query</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity a</span><br><span class="line"><span class="keyword">WHERE</span> <span class="keyword">cardinality</span>(pg_blocking_pids(a.pid)) <span class="operator">&gt;</span> <span class="number">0</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> a.query_start;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 未 granted 的鎖請求長什麼樣（relation / transactionid / advisory）</span></span><br><span class="line"><span class="keyword">SELECT</span> pid, locktype, relation::regclass <span class="keyword">AS</span> relation,</span><br><span class="line">       transactionid, mode, granted</span><br><span class="line"><span class="keyword">FROM</span> pg_locks</span><br><span class="line"><span class="keyword">WHERE</span> <span class="keyword">NOT</span> granted;</span><br></pre></td></tr></table></figure>
+
+<p>判讀順序：先看 <code>blocked_by</code> 指向的 pid 是不是 idle in transaction（<code>state</code> 與 <code>xact_start</code>），那通常是根源；再看等待者裡有沒有一支 DDL 站在佇列最前面把後面全擋住（soft block 的受害者們 <code>blocked_by</code> 會指向那支 DDL）。處置選項由輕到重：等它自然結束、<code>pg_cancel_backend(pid)</code> 取消當前 statement（idle in transaction 沒有 statement 可取消，取消無效）、<code>pg_terminate_backend(pid)</code> 終止 session（會 rollback 其交易）。最後一個要確認那個交易可安全 rollback 再按。</p>
+<p>另外兩個長期監控點：<code>log_lock_waits = on</code> 讓超過 <code>deadlock_timeout</code> 的等待進 log，事後可統計哪張表最常排隊；<code>pg_stat_database.deadlocks</code> 是每庫的 deadlock 累計數，突然上升代表新的取鎖路徑上線了。Lock table 本身也有上限：<code>max_locks_per_transaction</code>（預設 64）乘上連線數決定 shared memory 裡能追蹤的 object lock 數，分區表很多、單一交易碰大量分區時會撞到 <code>out of shared memory</code>，那是調這個參數（需重啟）的訊號，不是 row lock 的問題。</p>
+<h2 id="七、可重現實驗：三個-session-製造-convoy-與-deadlock"><a href="#七、可重現實驗：三個-session-製造-convoy-與-deadlock" class="headerlink" title="七、可重現實驗：三個 session 製造 convoy 與 deadlock"></a>七、可重現實驗：三個 session 製造 convoy 與 deadlock</h2><p>以下在測試庫用三個 psql session 依序操作；本文不附實測輸出，請以你環境的結果為準。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE TABLE</span> lock_demo (id <span class="type">int</span> <span class="keyword">PRIMARY KEY</span>, val <span class="type">int</span>);</span><br><span class="line"><span class="keyword">INSERT INTO</span> lock_demo <span class="keyword">VALUES</span> (<span class="number">1</span>, <span class="number">0</span>), (<span class="number">2</span>, <span class="number">0</span>);</span><br></pre></td></tr></table></figure>
+
+<p><strong>實驗 A（convoy）</strong>：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- Session 1：開交易讀一次，然後 idle 不 commit</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> lock_demo;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session 2：DDL 等待中（先設 lock_timeout 觀察它失敗而非排隊）</span></span><br><span class="line"><span class="keyword">SET</span> lock_timeout <span class="operator">=</span> <span class="string">&#x27;3s&#x27;</span>;</span><br><span class="line"><span class="keyword">ALTER TABLE</span> lock_demo <span class="keyword">ADD</span> <span class="keyword">COLUMN</span> note text;  <span class="comment">-- 等 3 秒後 55P03</span></span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session 2 重跑但不設 timeout，讓它站在佇列最前面</span></span><br><span class="line"><span class="keyword">SET</span> lock_timeout <span class="operator">=</span> <span class="string">&#x27;0&#x27;</span>;</span><br><span class="line"><span class="keyword">ALTER TABLE</span> lock_demo <span class="keyword">ADD</span> <span class="keyword">COLUMN</span> note text;  <span class="comment">-- 卡住</span></span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session 3：最單純的 SELECT 也卡住（soft block）</span></span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> lock_demo;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session 1：結束交易，佇列依序放行</span></span><br><span class="line"><span class="keyword">COMMIT</span>;</span><br></pre></td></tr></table></figure>
+
+<p>在 Session 3 卡住時，用第六節的查詢看 <code>blocked_by</code>：Session 3 指向 Session 2（等待者），Session 2 指向 Session 1（持有者）——這就是 soft block 的現場證據。</p>
+<p><strong>實驗 B（deadlock）</strong>：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- Session 1</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">UPDATE</span> lock_demo <span class="keyword">SET</span> val <span class="operator">=</span> val <span class="operator">+</span> <span class="number">1</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session 2</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">UPDATE</span> lock_demo <span class="keyword">SET</span> val <span class="operator">=</span> val <span class="operator">+</span> <span class="number">1</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">2</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session 1（等 Session 2 的列）</span></span><br><span class="line"><span class="keyword">UPDATE</span> lock_demo <span class="keyword">SET</span> val <span class="operator">=</span> val <span class="operator">+</span> <span class="number">1</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">2</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session 2（等 Session 1 的列，環成立）</span></span><br><span class="line"><span class="keyword">UPDATE</span> lock_demo <span class="keyword">SET</span> val <span class="operator">=</span> val <span class="operator">+</span> <span class="number">1</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;</span><br><span class="line"><span class="comment">-- 約 deadlock_timeout 後，其中一個 session 收到 40P01</span></span><br></pre></td></tr></table></figure>
+
+<p>注意兩支 <code>UPDATE</code> 都沒有寫任何顯式鎖——row lock 是寫入自動取的，deadlock 不需要 <code>LOCK</code> 指令參與。</p>
+<h2 id="八、實務檢查清單"><a href="#八、實務檢查清單" class="headerlink" title="八、實務檢查清單"></a>八、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> 所有 migration &#x2F; DDL session 設短 <code>lock_timeout</code> 並重試，不要讓 DDL 站在佇列最前面擋流量。</li>
+<li><input disabled="" type="checkbox"> 事故當下先跑 <code>pg_blocking_pids</code> 查詢分清持有者、佇列最前面的等待者、soft block 受害者，不要自己 join <code>pg_locks</code> 猜衝突。</li>
+<li><input disabled="" type="checkbox"> 根源常是 idle in transaction：同時查它釘住的 horizon（見 <a href="/postgresql-snapshot-xmin-horizon-deep-dive/">Snapshot 與 xmin Horizon 深度解析</a>），並評估 <code>idle_in_transaction_session_timeout</code> 分級設定。</li>
+<li><input disabled="" type="checkbox"> 多列更新在所有程式路徑用一致順序取鎖（<code>ORDER BY id FOR UPDATE</code>），交易層級要有 deadlock 重試。</li>
+<li><input disabled="" type="checkbox"> 外鍵 referencing 欄位建 index，避免父列異動時 seq scan 加大量 row lock。</li>
+<li><input disabled="" type="checkbox"> Job queue 用 <code>FOR UPDATE SKIP LOCKED</code>，不要用它做一般查詢；<code>NOWAIT</code> 用在「等不到就走」的路徑。</li>
+<li><input disabled="" type="checkbox"> Advisory lock 優先用 transaction-level；session-level 必須意識到 rollback 不釋放與連線池歸還問題。</li>
+<li><input disabled="" type="checkbox"> 開 <code>log_lock_waits</code> 並監控 <code>pg_stat_database.deadlocks</code>，把排隊熱點與新 deadlock 路徑變成可觀測訊號。</li>
+<li><input disabled="" type="checkbox"> 分區很多且出現 <code>out of shared memory</code> 時看 <code>max_locks_per_transaction</code>，不要誤診為 row lock 太多。</li>
+</ul>
+<p>鎖的問題表面上是「誰擋誰」，本質上是三個設計取捨：佇列公平性換來 convoy 風險、row lock 寫進 tuple 換來無上限的列鎖、deadlock 延遲偵測換來平常等待的低成本。理解這三個取捨，<code>pg_locks</code> 就從一張看不懂的表變成事故現場的地圖。更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>；整體排查順序見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>。</p>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/explicit-locking.html">PostgreSQL 18 Documentation — Explicit Locking</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/view-pg-locks.html">PostgreSQL 18 Documentation — pg_locks</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-locks.html">PostgreSQL 18 Documentation — Lock Management（deadlock_timeout &#x2F; max_locks_per_transaction）</a></li>
+<li>原始碼：<code>src/backend/storage/lmgr/lock.c</code>（lock manager 與 wait queue）、<code>src/backend/storage/lmgr/deadlock.c</code>（wait-for graph 偵測）、<code>src/backend/access/heap/heapam.c</code>（tuple row lock）</li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/">https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-btree-deduplication-index-bloat-deep-dive/" rel="bookmark">PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價</a></div>
+        <div class="popular-posts-excerpt"><p>低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/" rel="bookmark">PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫</a></div>
+        <div class="popular-posts-excerpt"><p>EXPLAIN 預估 rows 差一百倍時，問題通常不在 cost 參數，而在統計資訊。本文拆 ANALYZE 的抽樣、MCV、histogram、n_distinct 與 extended statistics，附可重現 SQL 與判讀方法。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-shared-buffers-clock-sweep-deep-dive/" rel="bookmark">PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？</a></div>
+        <div class="popular-posts-excerpt"><p>shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache/pg_stat_io 判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-snapshot-xmin-horizon-deep-dive/" rel="bookmark">PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？</a></div>
+        <div class="popular-posts-excerpt"><p>Snapshot 不是資料副本，而是 xmin/xmax/xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-checkpoint-full-page-writes-wal-amplification/" rel="bookmark">PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？</a></div>
+        <div class="popular-posts-excerpt"><p>Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal/pg_stat_checkpointer 的判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/azure-flexible-longterm-backup/" rel="bookmark">Azure PostgreSQL Flexible long term backup with Managed Identity</a></div>
+        <div class="popular-posts-excerpt"><p>Step-by-step guide to configure long-term backup (beyond 35 days) on Azure PostgreSQL Flexible Server using Managed Identity, pg_dump, and Azure Blob Storage</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/logical-replication-checker-replication_checker_rs/" rel="bookmark">Rust 實作的 PostgreSQL logical replication checker (replication_checker_rs)</a></div>
+        <div class="popular-posts-excerpt"><p>Rust 實作的 PostgreSQL logical replication 協議解析工具，可建立 replication slot 並即時顯示資料變更，適合學習與驗證複寫設定</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/map-theory/" rel="bookmark">資料庫查詢核心概念-地圖理論</a></div>
+        <div class="popular-posts-excerpt"><p>深入理解資料庫查詢優化器運作原理：用地圖理論解析 PostgreSQL 執行計畫生成機制，從 Parser、Planner 到 Executor，掌握統計資訊與成本估算，優化 SQL 查詢效能</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance/" rel="tag"># Performance</a>
+              <a href="/tags/Internals/" rel="tag"># Internals</a>
+              <a href="/tags/Locking/" rel="tag"># Locking</a>
+              <a href="/tags/Deadlock/" rel="tag"># Deadlock</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/" rel="prev" title="PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E4%B8%80%E6%94%AF-DDL%EF%BC%8C%E6%95%B4%E5%BC%B5%E8%A1%A8%E5%81%9C%E6%93%BA"><span class="nav-number">1.</span> <span class="nav-text">前言：一支 DDL，整張表停擺</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%818-%E7%A8%AE-table-lock-mode%EF%BC%9A%E5%8F%AA%E7%9C%8B%E8%A1%9D%E7%AA%81%E8%A1%A8"><span class="nav-number">2.</span> <span class="nav-text">一、8 種 table lock mode：只看衝突表</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81Wait-queue-%E8%88%87-soft-block%EF%BC%9A%E5%85%AC%E5%B9%B3%E7%9A%84%E4%BB%A3%E5%83%B9"><span class="nav-number">3.</span> <span class="nav-text">二、Wait queue 與 soft block：公平的代價</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81Row-lock%EF%BC%9A%E5%AF%AB%E5%9C%A8-tuple-header%EF%BC%8C%E4%B8%8D%E5%9C%A8-shared-memory"><span class="nav-number">4.</span> <span class="nav-text">三、Row lock：寫在 tuple header，不在 shared memory</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81Deadlock%EF%BC%9Await-for-graph-%E8%88%87%E3%80%8C%E8%AA%B0%E6%AA%A2%E6%9F%A5%E8%AA%B0%E6%AD%BB%E3%80%8D"><span class="nav-number">5.</span> <span class="nav-text">四、Deadlock：wait-for graph 與「誰檢查誰死」</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81Advisory-lock%EF%BC%9A%E9%8E%96%E4%B8%80%E5%80%8B%E6%95%B8%E5%AD%97%EF%BC%8C%E4%B8%8D%E6%98%AF%E5%88%97"><span class="nav-number">6.</span> <span class="nav-text">五、Advisory lock：鎖一個數字，不是列</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E5%88%A4%E8%AE%80%E5%B7%A5%E5%85%B7%EF%BC%9Apg-locks-%E8%88%87-pg-blocking-pids"><span class="nav-number">7.</span> <span class="nav-text">六、判讀工具：pg_locks 與 pg_blocking_pids</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E5%AF%A6%E9%A9%97%EF%BC%9A%E4%B8%89%E5%80%8B-session-%E8%A3%BD%E9%80%A0-convoy-%E8%88%87-deadlock"><span class="nav-number">8.</span> <span class="nav-text">七、可重現實驗：三個 session 製造 convoy 與 deadlock</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AB%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">9.</span> <span class="nav-text">八、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">10.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">154</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">83</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">177</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">920k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">13:57</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-lock-manager-deadlock-pg-locks-deep-dive/";
+    this.page.identifier = "postgresql-lock-manager-deadlock-pg-locks-deep-dive/";
+    this.page.title = "PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
