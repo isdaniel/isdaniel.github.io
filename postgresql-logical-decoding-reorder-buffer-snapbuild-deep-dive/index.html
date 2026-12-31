@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="WAL 裡是交錯寫入的物理紀錄，consumer 拿到的卻是依 commit 順序排列的 row 事件。本文拆 decode.c、ReorderBuffer 與 SnapBuild 三個模組如何重組交易、還原歷史 catalog、處理大交易 spill 與 streaming，附 test_decoding 可重現實驗。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="WAL 裡是交錯寫入的物理紀錄，consumer 拿到的卻是依 commit 順序排列的 row 事件。本文拆 decode.c、ReorderBuffer 與 SnapBuild 三個模組如何重組交易、還原歷史 catalog、處理大交易 spill 與 streaming，附 test_decoding 可重現實驗。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive.png">
+<meta property="article:published_time" content="2026-12-31T01:16:00.000Z">
+<meta property="article:modified_time" content="2026-12-31T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="CDC">
+<meta property="article:tag" content="Internals">
+<meta property="article:tag" content="Logical-Decoding">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Replication">
+<meta property="article:tag" content="WAL">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？ | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,logical decoding,ReorderBuffer,SnapBuild,catalog snapshot,pgoutput,test_decoding,logical_decoding_work_mem,streaming,replica identity,CDC,pg_stat_replication_slots">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/"},"headline":"PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？","description":"WAL 裡是交錯寫入的物理紀錄，consumer 拿到的卻是依 commit 順序排列的 row 事件。本文拆 decode.c、ReorderBuffer 與 SnapBuild 三個模組如何重組交易、還原歷史 catalog、處理大交易 spill 與 streaming，附 test_decoding 可重現實驗。","datePublished":"2026-12-31T01:16:00.000Z","dateModified":"2026-12-31T01:16:00.000Z","wordCount":3281,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,logical decoding,ReorderBuffer,SnapBuild,catalog snapshot,pgoutput,test_decoding,logical_decoding_work_mem,streaming,replica identity,CDC,pg_stat_replication_slots","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"WAL","item":"https://isdaniel.github.io/categories/PostgreSQL/WAL/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？","item":"https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">178</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">83</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">155</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2026-12-31 09:16:00" datetime="2026-12-31T09:16:00+08:00">2026-12-31</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/WAL/" rel="index"><span>WAL</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>7.6k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>7 分鐘</span>
+            </span>
+            <div class="post-description">WAL 裡是交錯寫入的物理紀錄，consumer 拿到的卻是依 commit 順序排列的 row 事件。本文拆 decode.c、ReorderBuffer 與 SnapBuild 三個模組如何重組交易、還原歷史 catalog、處理大交易 spill 與 streaming，附 test_decoding 可重現實驗。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive.png">
+        </div>
+        <h2 id="前言：兩個交易交錯寫-WAL，事件卻不交錯"><a href="#前言：兩個交易交錯寫-WAL，事件卻不交錯" class="headerlink" title="前言：兩個交易交錯寫 WAL，事件卻不交錯"></a>前言：兩個交易交錯寫 WAL，事件卻不交錯</h2><p>CDC consumer 看到的世界很乾淨：<code>BEGIN → INSERT → UPDATE → COMMIT</code>，一個交易接一個交易，順序就是 commit 的順序。但 WAL 裡的現實完全不是這樣：十個 backend 同時寫，紀錄依「寫入時間」交錯排列，一個長交易的變更散落在幾百 MB 的 WAL 裡，中間還夾著 <code>ALTER TABLE</code> 改了 schema、TOAST 把大欄位切成 chunk 分段寫入。從這鍋物理紀錄裡還原出乾淨的邏輯事件，就是 logical decoding 在做的事。</p>
+<p>站內的 <a href="/postgresql-replication-slot-wal-retention-deep-dive/">PostgreSQL Replication Slot 深度解析</a> 講了 slot 如何釘住 WAL 與 <code>catalog_xmin</code>；<a href="/postgresql-checkpoint-full-page-writes-wal-amplification/">Checkpoint 與 Full Page Writes</a> 講 WAL 在產生側如何放大。本文補中間這段：<strong>WAL 被讀出來之後、變成事件之前</strong>，發生了什麼事。這也是 <a href="/pg-walstream-rust-postgresql-wal-streaming/">pg-walstream</a> 這類 CDC 工具在 protocol 另一端接到的東西的來源。</p>
+<p>先講結論：</p>
+<ul>
+<li><strong>Logical decoding 是三個模組的流水線</strong>：<code>decode.c</code> 分派 WAL record、<code>reorderbuffer.c</code> 把交錯的變更依交易重組、<code>snapbuild.c</code> 維護歷史 catalog snapshot 讓舊紀錄能用當時的 schema 解讀。Output plugin（<code>pgoutput</code>、<code>test_decoding</code>）只負責最後的序列化格式。</li>
+<li><strong>事件順序是 commit 順序，不是寫入順序</strong>：ReorderBuffer 把每個交易的變更先扣住，看到 commit record 才整包送出；abort 的交易永遠不會出現。這是 CDC 能保證交易原子性的根本原因，也是大交易延遲的來源。</li>
+<li><strong>大交易有兩條逃生路</strong>：超過 <code>logical_decoding_work_mem</code>（預設 64MB）時把變更 spill 到磁碟，或在 PG14+ 用 streaming 把未 commit 的變更先送給 consumer。前者用 I&#x2F;O 換記憶體，後者把「可能 abort」的風險轉移給 consumer。</li>
+<li><strong>解碼成本在 publisher 上，且是單執行緒的</strong>：每個 slot 一個 walsender，它要掃過整個 cluster 的 WAL（slot 綁的是單一 database，但 WAL 是全 cluster 共用的），publication 過濾發生在解碼之後。CDC lag 不一定是 consumer 慢，也可能是解碼本身跟不上。</li>
+</ul>
+<h2 id="一、為什麼需要重組：WAL-的寫入順序-≠-交易順序"><a href="#一、為什麼需要重組：WAL-的寫入順序-≠-交易順序" class="headerlink" title="一、為什麼需要重組：WAL 的寫入順序 ≠ 交易順序"></a>一、為什麼需要重組：WAL 的寫入順序 ≠ 交易順序</h2><p>WAL 是 append-only 的物理日誌，紀錄的是「哪個 page 的哪個 offset 改了什麼」，不是「哪一列變成什麼」。三個落差決定了 logical decoding 的全部工作量：</p>
+<ol>
+<li><strong>交錯</strong>：並行交易的紀錄依寫入時刻交錯。交易 A 先寫了 100 列、交易 B 後開始但先 commit，WAL 裡是 A、B、A、B……，consumer 卻必須先收到完整的 B、再收到完整的 A。</li>
+<li><strong>物理 vs 邏輯</strong>：heap insert&#x2F;update&#x2F;delete 的 WAL record 帶的是 tuple 的物理映像。要還原成「欄位名 &#x3D; 值」，需要知道該表在<strong>當時</strong>的 schema——而 schema 可能在交易進行中被 DDL 改過。</li>
+<li><strong>不完整</strong>：TOAST 大值被切成 chunk 分別寫入；subtransaction（savepoint）的變更要等父交易 commit 才算數；speculative insertion（<code>INSERT ... ON CONFLICT</code>）的 tuple 可能被取消。這些都要在重組時拼回去或丟掉。</li>
+</ol>
+<p>前提條件是 <code>wal_level = logical</code>：它讓 WAL 多記錄解碼需要的資訊（例如 catalog 變更的追蹤、UPDATE&#x2F;DELETE 的舊列識別資訊，見第四節的 replica identity）。這個參數只能在 server 啟動時設定，所以「臨時想開 CDC」通常意味著一次重啟規劃——這是架構決策，不是開關。</p>
+<h2 id="二、流水線三模組：decode、reorder、snapbuild"><a href="#二、流水線三模組：decode、reorder、snapbuild" class="headerlink" title="二、流水線三模組：decode、reorder、snapbuild"></a>二、流水線三模組：decode、reorder、snapbuild</h2><p>原始碼在 <code>src/backend/replication/logical/</code>，分工非常乾淨：</p>
+<table>
+<thead>
+<tr>
+<th>模組</th>
+<th>職責</th>
+<th>關鍵狀態</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>decode.c</code></td>
+<td>逐筆讀 WAL record，依 resource manager 分派：heap 變更給 ReorderBuffer、catalog 相關紀錄給 SnapBuild、commit&#x2F;abort 觸發結算</td>
+<td>目前讀到的 LSN</td>
+</tr>
+<tr>
+<td><code>reorderbuffer.c</code></td>
+<td>依 XID 收集變更、拼 TOAST、合併 subtransaction，commit 時依序呼叫 output plugin</td>
+<td>每個進行中交易的變更佇列</td>
+</tr>
+<tr>
+<td><code>snapbuild.c</code></td>
+<td>從 WAL 重建「歷史 catalog snapshot」，讓每個變更能用它發生當下的 schema 解讀</td>
+<td>running transactions、catalog xmin</td>
+</tr>
+</tbody></table>
+<p>幾個機制細節決定了行為邊界：</p>
+<ul>
+<li><strong>Subtransaction 用 heap 合併</strong>：savepoint 的變更先掛在子交易底下，父交易 commit 時，ReorderBuffer 用一個以 LSN 為鍵的 binary heap 把各子交易的變更流依原始順序合併。所以 consumer 看到的是單一平坦的交易，savepoint 的存在被完全抹除；rollback to savepoint 的部分則直接丟棄。</li>
+<li><strong>TOAST 在這裡重組</strong>：大欄位的 chunk 依序收集、拼回完整值才送出。反過來說，<a href="/postgresql-varlena-toast-deep-dive/">Varlena 與 TOAST 深挖</a> 裡的儲存成本，在 CDC 路徑上會再付一次解碼與傳輸成本——<code>REPLICA IDENTITY FULL</code> 加上大 TOAST 欄位，是 WAL 量與解碼成本的雙重放大器。</li>
+<li><strong>Output plugin 是 callback 介面</strong>：<code>begin_cb</code>、<code>change_cb</code>、<code>commit_cb</code>（以及 streaming &#x2F; two-phase 的延伸 callback）。<code>pgoutput</code> 把它編成二進位 protocol 給原生 logical replication；<code>test_decoding</code>（contrib 模組）輸出人類可讀文字，適合實驗與除錯，但格式不是穩定介面，不要拿它當生產 consumer 的解析目標。</li>
+</ul>
+<h2 id="三、SnapBuild：為什麼解碼需要「歷史的」catalog"><a href="#三、SnapBuild：為什麼解碼需要「歷史的」catalog" class="headerlink" title="三、SnapBuild：為什麼解碼需要「歷史的」catalog"></a>三、SnapBuild：為什麼解碼需要「歷史的」catalog</h2><p>這是最容易被低估的一塊。假設交易 A 在 10:00 寫入一列（當時表有 3 個欄位），10:01 有人 <code>ALTER TABLE ADD COLUMN</code>，A 在 10:02 才 commit。解碼器讀到 A 的 insert record 時，「現在的」catalog 已經是 4 個欄位了；用現在的 schema 去解舊 tuple，欄位對位就會錯。</p>
+<p>SnapBuild 的解法是維護一份隨 WAL 推進的歷史 catalog 視圖：它追蹤 running transactions 的集合，知道哪些 catalog 變更在某個 LSN 時點「可見」，並為每個交易準備它開始當下的 catalog snapshot。兩個實務後果：</p>
+<ol>
+<li><strong><code>catalog_xmin</code> 被釘住</strong>：slot 的 <code>catalog_xmin</code> 就是 SnapBuild 還需要回溯到的最舊 catalog 版本，VACUUM 不能回收比它新的 catalog 死列（見 Replication Slot 篇）。一個落後的 consumer 擋的不只是 WAL 回收，還有 catalog 的清理。</li>
+<li><strong>Slot 建立要等 consistent point</strong>：新 slot 不能從任意 LSN 開始解碼，必須等到 SnapBuild 能建立完整一致 snapshot 的位置，並可匯出 snapshot 讓 consumer 先做初始資料同步、再接續串流。這就是為什麼建立 logical slot 有時會「等一下」，以及為什麼初始同步與串流之間不會漏資料——兩者用同一個 snapshot 對齊。</li>
+</ol>
+<p>DDL 本身不會被複寫成事件（logical decoding 只送 row 變更與 truncate 等資料變更），但 DDL 的 catalog 變更會被 SnapBuild 吸收，讓後續變更用新 schema 解讀。Consumer 端的 schema 演進要自己處理：<code>pgoutput</code> 會在表結構改變後重送 relation 訊息，consumer 必須能接受欄位增減，而不是假設 schema 永遠不變。</p>
+<h2 id="四、舊列長什麼樣：replica-identity-決定-WAL-寫多少"><a href="#四、舊列長什麼樣：replica-identity-決定-WAL-寫多少" class="headerlink" title="四、舊列長什麼樣：replica identity 決定 WAL 寫多少"></a>四、舊列長什麼樣：replica identity 決定 WAL 寫多少</h2><p>INSERT 的新列永遠完整；UPDATE&#x2F;DELETE 的<strong>舊列</strong>要送多少，由表的 replica identity 決定，而這直接影響 WAL 產生量：</p>
+<table>
+<thead>
+<tr>
+<th>設定</th>
+<th>舊列內容</th>
+<th>代價</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>DEFAULT</code>（預設）</td>
+<td>有 primary key 時只記 PK 欄位；無 PK 時不記舊列識別資訊</td>
+<td>WAL 最省；無 PK 的表在 subscriber 端可能找不到要更新&#x2F;刪除的列</td>
+</tr>
+<tr>
+<td><code>FULL</code></td>
+<td>整列舊值</td>
+<td>WAL 與解碼成本最高，TOAST 大欄位每次 update 都全量進 WAL</td>
+</tr>
+<tr>
+<td><code>INDEX</code></td>
+<td>指定 unique index 的欄位</td>
+<td>折衷；index 必須是 unique、非 partial 等條件</td>
+</tr>
+<tr>
+<td><code>NOTHING</code></td>
+<td>不記</td>
+<td>只適合不需要 update&#x2F;delete 定位的場景</td>
+</tr>
+</tbody></table>
+<p>實務推論：CDC 目標表沒有 primary key 又用預設值，是最常見的「事件到了但套用不了」根源；反之，全表 <code>FULL</code> 是最常見的 WAL 暴漲根源。正確做法是逐表評估：有 PK 用預設、需要舊值做稽核或下游 merge 的表才開 <code>FULL</code>，並接受它的 WAL 成本。</p>
+<h2 id="五、大交易：spill-與-streaming-的取捨"><a href="#五、大交易：spill-與-streaming-的取捨" class="headerlink" title="五、大交易：spill 與 streaming 的取捨"></a>五、大交易：spill 與 streaming 的取捨</h2><p>ReorderBuffer 扣住未 commit 交易的全部變更，記憶體用量由 <code>logical_decoding_work_mem</code>（預設 64MB，per decoding connection）封頂。超過時，解碼器挑<strong>目前佔記憶體最大的交易</strong>處理，有兩條路：</p>
+<ul>
+<li><strong>Spill（預設行為）</strong>：把該交易的已解碼變更序列化寫到 slot 目錄下的檔案，commit 時再讀回來送出。正確性不變，代價是 publisher 磁碟 I&#x2F;O 與 commit 後的延遲尖峰——一個跑了十分鐘的批次交易，commit 後 consumer 還要等它把 spill 檔案讀完、整包送完。</li>
+<li><strong>Streaming（PG14+，subscription 的 <code>streaming</code> 選項）</strong>：把未 commit 的變更先串流給 subscriber 暫存，commit 時才正式套用。延遲與 publisher 記憶體壓力都下降，但 consumer 必須能處理「串到一半 abort」的情況（stream abort 訊息），下游是自寫 CDC 時這是必須實作的狀態機，不是可選功能。</li>
+</ul>
+<p>Two-phase commit 是同一主題的延伸：slot 建立時開啟 <code>two_phase</code> 選項後，prepared transaction 會在 prepare 時就解碼送出（<code>prepare_cb</code>），之後 <code>COMMIT PREPARED</code> 再送結算訊息。需要跨系統原子性的 CDC 才用得到，一般場景不要為了「好像比較完整」而開啟——它讓 consumer 的狀態機複雜一截。</p>
+<p>觀測工具是 PG14+ 的 <code>pg_stat_replication_slots</code>：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> slot_name,</span><br><span class="line">       spill_txns, spill_count, pg_size_pretty(spill_bytes)  <span class="keyword">AS</span> spilled,</span><br><span class="line">       stream_txns, stream_count, pg_size_pretty(stream_bytes) <span class="keyword">AS</span> streamed,</span><br><span class="line">       total_txns, pg_size_pretty(total_bytes) <span class="keyword">AS</span> decoded,</span><br><span class="line">       stats_reset</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_replication_slots</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> spill_bytes <span class="keyword">DESC</span>;</span><br></pre></td></tr></table></figure>
+
+<p>判讀方式：計數器是自 <code>stats_reset</code> 以來的累計值，要看兩次取樣的<strong>增量</strong>。<code>spill_bytes</code> 持續成長代表大交易在 publisher 上反覆寫讀磁碟，處置順序由便宜到貴：把批次工作拆成小交易、調高 <code>logical_decoding_work_mem</code>（每個 walsender 一份，slot 不多時可以給得比 <code>work_mem</code> 大方）、或啟用 streaming。注意調高 work_mem 只是把 spill 門檻往後推，交易本身的延遲（commit 前 consumer 什麼都看不到）在非 streaming 模式下不變。</p>
+<h2 id="六、可重現實驗：用-test-decoding-看-commit-順序與-rollback-消失"><a href="#六、可重現實驗：用-test-decoding-看-commit-順序與-rollback-消失" class="headerlink" title="六、可重現實驗：用 test_decoding 看 commit 順序與 rollback 消失"></a>六、可重現實驗：用 test_decoding 看 commit 順序與 rollback 消失</h2><p>前提：測試實例設 <code>wal_level = logical</code> 並重啟，<code>test_decoding</code> 模組可用。以下不附實測輸出，LSN 與 XID 以你的環境為準。</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE TABLE</span> cdc_demo (id <span class="type">int</span> <span class="keyword">PRIMARY KEY</span>, val text);</span><br><span class="line"><span class="keyword">SELECT</span> pg_create_logical_replication_slot(<span class="string">&#x27;demo_slot&#x27;</span>, <span class="string">&#x27;test_decoding&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<p>兩個 session 交錯操作（A 先寫、B 後寫但先 commit，另加一個 rollback）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- Session A</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">INSERT INTO</span> cdc_demo <span class="keyword">VALUES</span> (<span class="number">1</span>, <span class="string">&#x27;from A&#x27;</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session B</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">INSERT INTO</span> cdc_demo <span class="keyword">VALUES</span> (<span class="number">2</span>, <span class="string">&#x27;from B&#x27;</span>);</span><br><span class="line"><span class="keyword">COMMIT</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session A</span></span><br><span class="line"><span class="keyword">INSERT INTO</span> cdc_demo <span class="keyword">VALUES</span> (<span class="number">3</span>, <span class="string">&#x27;also A&#x27;</span>);</span><br><span class="line"><span class="keyword">COMMIT</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session B：這個交易不該出現在事件流裡</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">INSERT INTO</span> cdc_demo <span class="keyword">VALUES</span> (<span class="number">4</span>, <span class="string">&#x27;rolled back&#x27;</span>);</span><br><span class="line"><span class="keyword">ROLLBACK</span>;</span><br></pre></td></tr></table></figure>
+
+<p>讀取事件（<code>peek</code> 不消費、可重複讀；<code>get</code> 會推進 slot，讀過就沒了）：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">SELECT</span> lsn, xid, data</span><br><span class="line"><span class="keyword">FROM</span> pg_logical_slot_peek_changes(<span class="string">&#x27;demo_slot&#x27;</span>, <span class="keyword">NULL</span>, <span class="keyword">NULL</span>);</span><br></pre></td></tr></table></figure>
+
+<p>預期觀察：B 的交易整包出現在 A 之前（commit 順序，不是寫入順序）；A 的兩列在同一個 <code>BEGIN...COMMIT</code> 區塊內；rollback 的 id&#x3D;4 不存在。接著驗證 replica identity 的效果：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">UPDATE</span> cdc_demo <span class="keyword">SET</span> val <span class="operator">=</span> <span class="string">&#x27;updated&#x27;</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;</span><br><span class="line"><span class="keyword">DELETE</span> <span class="keyword">FROM</span> cdc_demo <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">2</span>;</span><br><span class="line"><span class="keyword">SELECT</span> data <span class="keyword">FROM</span> pg_logical_slot_get_changes(<span class="string">&#x27;demo_slot&#x27;</span>, <span class="keyword">NULL</span>, <span class="keyword">NULL</span>);</span><br><span class="line"><span class="comment">-- 預設 replica identity：DELETE 只帶 id；UPDATE 帶新列</span></span><br><span class="line"></span><br><span class="line"><span class="keyword">ALTER TABLE</span> cdc_demo REPLICA <span class="keyword">IDENTITY</span> <span class="keyword">FULL</span>;</span><br><span class="line"><span class="keyword">DELETE</span> <span class="keyword">FROM</span> cdc_demo <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;</span><br><span class="line"><span class="keyword">SELECT</span> data <span class="keyword">FROM</span> pg_logical_slot_get_changes(<span class="string">&#x27;demo_slot&#x27;</span>, <span class="keyword">NULL</span>, <span class="keyword">NULL</span>);</span><br><span class="line"><span class="comment">-- FULL：DELETE 帶完整舊列</span></span><br><span class="line"></span><br><span class="line"><span class="keyword">SELECT</span> pg_drop_replication_slot(<span class="string">&#x27;demo_slot&#x27;</span>);</span><br></pre></td></tr></table></figure>
+
+<p>最後一步不要省：實驗用的 slot 不 drop，就是下一篇 Replication Slot 事故的開頭。</p>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> 開 CDC 前先確認 <code>wal_level = logical</code> 已規劃進重啟窗口；它不是線上開關。</li>
+<li><input disabled="" type="checkbox"> CDC 目標表逐表檢查 primary key 與 replica identity：無 PK 用預設會套用不了，全表 <code>FULL</code> 會讓 WAL 與解碼成本一起漲。</li>
+<li><input disabled="" type="checkbox"> 監控 <code>pg_stat_replication_slots</code> 的 spill 增量與 slot 的 <code>catalog_xmin</code> 年齡；前者看解碼成本，後者看 catalog 清理被釘多久。</li>
+<li><input disabled="" type="checkbox"> 大批次工作拆小交易；拆不了再評估調高 <code>logical_decoding_work_mem</code> 或啟用 streaming，並確認 consumer 能處理 stream abort。</li>
+<li><input disabled="" type="checkbox"> CDC lag 排查先分清三段：publisher 解碼（walsender CPU、spill）、傳輸、consumer 套用。Publication 過濾在解碼之後，發佈的表少不代表解碼便宜。</li>
+<li><input disabled="" type="checkbox"> Consumer 必須處理 schema 演進（relation 訊息重送、欄位增減）與重送（at-least-once）：以 LSN 或交易邊界做冪等，不要假設 exactly-once。</li>
+<li><input disabled="" type="checkbox"> 自寫 consumer 不要解析 <code>test_decoding</code> 文字格式；用 <code>pgoutput</code> protocol 或成熟函式庫（見 <a href="/pg-walstream-rust-postgresql-wal-streaming/">pg-walstream</a>）。</li>
+<li><input disabled="" type="checkbox"> Slot 的建立、初始 snapshot、consumer 上線要當成一個流程演練；下線時 drop slot 寫進流程，不要靠人記得（見 <a href="/postgresql-replication-slot-wal-retention-deep-dive/">Replication Slot 深度解析</a>）。</li>
+</ul>
+<p>Logical decoding 的本質，是用 publisher 上的 CPU 與記憶體，把物理 WAL 的三個落差（交錯、物理映像、schema 漂移）逐一補回去，換取 consumer 端乾淨的交易事件流。理解 ReorderBuffer 扣住什麼、SnapBuild 釘住什麼、spill 與 streaming 各把成本推給誰，CDC 的延遲與成本就不再是黑箱。更多同主題文章在 <a href="/topics/postgresql-wal-replication-cdc/">PostgreSQL WAL, Logical Replication and CDC</a>。</p>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/logicaldecoding.html">PostgreSQL 18 Documentation — Logical Decoding</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/logical-replication.html">PostgreSQL 18 Documentation — Logical Replication（replica identity &#x2F; streaming）</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/monitoring-stats.html">PostgreSQL 18 Documentation — pg_stat_replication_slots</a></li>
+<li>原始碼：<code>src/backend/replication/logical/decode.c</code>（WAL record 分派）、<code>src/backend/replication/logical/reorderbuffer.c</code>（交易重組、spill&#x2F;streaming）、<code>src/backend/replication/logical/snapbuild.c</code>（歷史 catalog snapshot）</li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/">https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive-en/" rel="bookmark">PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It</a></div>
+        <div class="popular-posts-excerpt"><p>pg_wal keeps growing and max_wal_size seems ignored? An unconsumed replication slot is pinning restart_lsn. Three retention mechanisms, wal_status, and both safety valves.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive/" rel="bookmark">PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來</a></div>
+        <div class="popular-posts-excerpt"><p>pg_wal 一直長、max_wal_size 形同虛設，多半是沒人消費的 replication slot 釘住 restart_lsn。本文拆三個保留機制、wal_status 四狀態與兩個保險絲的取捨，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-walstream-rust-postgresql-wal-streaming/" rel="bookmark">pg-walstream: High-Performance PostgreSQL WAL Streaming in Rust</a></div>
+        <div class="popular-posts-excerpt"><p>A high-performance Rust library for PostgreSQL logical and physical WAL streaming: pgoutput v1-v4, BASE_BACKUP, WalRouter, managed snapshots and 200K+ events/sec load tests.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg-migrator-online-postgresql-migration/" rel="bookmark">pg_dbmigrator: Near-Zero-Downtime PostgreSQL Migration with Online Mode</a></div>
+        <div class="popular-posts-excerpt"><p>pg_dbmigrator is a Rust CLI for PostgreSQL migration: offline dump/restore, near-zero-downtime online mode via logical replication, and a read-only verify mode. Hands-on guide.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/pg2any-rust-introduce/" rel="bookmark">pg2any: A Rust CDC Library for Streaming PostgreSQL Changes to Any Database</a></div>
+        <div class="popular-posts-excerpt"><p>pg2any is a Rust CDC library that streams PostgreSQL changes via logical replication to MySQL, SQL Server, SQLite, or Kafka, with an opt-in initial snapshot and crash-safe persistence</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-btree-deduplication-index-bloat-deep-dive/" rel="bookmark">PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價</a></div>
+        <div class="popular-posts-excerpt"><p>低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-checkpoint-full-page-writes-wal-amplification/" rel="bookmark">PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？</a></div>
+        <div class="popular-posts-excerpt"><p>Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal/pg_stat_checkpointer 的判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-lock-manager-deadlock-pg-locks-deep-dive/" rel="bookmark">PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？</a></div>
+        <div class="popular-posts-excerpt"><p>一個 ALTER TABLE 等不到鎖，後面的 SELECT 卻全部卡住——這不是 bug，是 lock queue 的公平性。本文拆 8 種 table lock mode、4 種 row lock、wait queue 的 soft block、deadlock 偵測與 pg_locks 判讀，附三 session 可重現實驗。</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-wal-replication-cdc/">PostgreSQL WAL、邏輯複寫與 CDC</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/CDC/" rel="tag"># CDC</a>
+              <a href="/tags/WAL/" rel="tag"># WAL</a>
+              <a href="/tags/Internals/" rel="tag"># Internals</a>
+              <a href="/tags/Logical-Decoding/" rel="tag"># Logical-Decoding</a>
+              <a href="/tags/Replication/" rel="tag"># Replication</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-lock-manager-deadlock-pg-locks-deep-dive/" rel="prev" title="PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E5%85%A9%E5%80%8B%E4%BA%A4%E6%98%93%E4%BA%A4%E9%8C%AF%E5%AF%AB-WAL%EF%BC%8C%E4%BA%8B%E4%BB%B6%E5%8D%BB%E4%B8%8D%E4%BA%A4%E9%8C%AF"><span class="nav-number">1.</span> <span class="nav-text">前言：兩個交易交錯寫 WAL，事件卻不交錯</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81%E7%82%BA%E4%BB%80%E9%BA%BC%E9%9C%80%E8%A6%81%E9%87%8D%E7%B5%84%EF%BC%9AWAL-%E7%9A%84%E5%AF%AB%E5%85%A5%E9%A0%86%E5%BA%8F-%E2%89%A0-%E4%BA%A4%E6%98%93%E9%A0%86%E5%BA%8F"><span class="nav-number">2.</span> <span class="nav-text">一、為什麼需要重組：WAL 的寫入順序 ≠ 交易順序</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81%E6%B5%81%E6%B0%B4%E7%B7%9A%E4%B8%89%E6%A8%A1%E7%B5%84%EF%BC%9Adecode%E3%80%81reorder%E3%80%81snapbuild"><span class="nav-number">3.</span> <span class="nav-text">二、流水線三模組：decode、reorder、snapbuild</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81SnapBuild%EF%BC%9A%E7%82%BA%E4%BB%80%E9%BA%BC%E8%A7%A3%E7%A2%BC%E9%9C%80%E8%A6%81%E3%80%8C%E6%AD%B7%E5%8F%B2%E7%9A%84%E3%80%8Dcatalog"><span class="nav-number">4.</span> <span class="nav-text">三、SnapBuild：為什麼解碼需要「歷史的」catalog</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81%E8%88%8A%E5%88%97%E9%95%B7%E4%BB%80%E9%BA%BC%E6%A8%A3%EF%BC%9Areplica-identity-%E6%B1%BA%E5%AE%9A-WAL-%E5%AF%AB%E5%A4%9A%E5%B0%91"><span class="nav-number">5.</span> <span class="nav-text">四、舊列長什麼樣：replica identity 決定 WAL 寫多少</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E5%A4%A7%E4%BA%A4%E6%98%93%EF%BC%9Aspill-%E8%88%87-streaming-%E7%9A%84%E5%8F%96%E6%8D%A8"><span class="nav-number">6.</span> <span class="nav-text">五、大交易：spill 與 streaming 的取捨</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E5%AF%A6%E9%A9%97%EF%BC%9A%E7%94%A8-test-decoding-%E7%9C%8B-commit-%E9%A0%86%E5%BA%8F%E8%88%87-rollback-%E6%B6%88%E5%A4%B1"><span class="nav-number">7.</span> <span class="nav-text">六、可重現實驗：用 test_decoding 看 commit 順序與 rollback 消失</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">155</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">83</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">178</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">929k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">14:04</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/";
+    this.page.identifier = "postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/";
+    this.page.title = "PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>

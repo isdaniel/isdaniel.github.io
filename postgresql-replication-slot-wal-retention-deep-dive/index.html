@@ -32,7 +32,7 @@
 <meta property="og:locale" content="zh_TW">
 <meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-replication-slot-wal-retention-deep-dive.png">
 <meta property="article:published_time" content="2026-12-22T01:16:00.000Z">
-<meta property="article:modified_time" content="2026-12-27T08:49:00.000Z">
+<meta property="article:modified_time" content="2026-12-31T01:16:00.000Z">
 <meta property="article:author" content="Daniel Shih">
 <meta property="article:tag" content="CDC">
 <meta property="article:tag" content="PostgreSQL">
@@ -126,7 +126,7 @@
 <link rel="alternate" hreflang="zh-TW" href="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/">
 <link rel="alternate" hreflang="en" href="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/">
 <link rel="alternate" hreflang="x-default" href="https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive-en/">
-<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/"},"headline":"PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來","description":"pg_wal 一直長、max_wal_size 形同虛設，多半是沒人消費的 replication slot 釘住 restart_lsn。本文拆三個保留機制、wal_status 四狀態與兩個保險絲的取捨，附可重現 SQL。","datePublished":"2026-12-22T01:16:00.000Z","dateModified":"2026-12-27T08:49:00.000Z","wordCount":3215,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,replication slot,pg_replication_slots,restart_lsn,confirmed_flush_lsn,max_slot_wal_keep_size,idle_replication_slot_timeout,wal_status,catalog_xmin,WAL retention,logical decoding,CDC","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-replication-slot-wal-retention-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"WAL","item":"https://isdaniel.github.io/categories/PostgreSQL/WAL/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來","item":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/"}]}]}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/"},"headline":"PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來","description":"pg_wal 一直長、max_wal_size 形同虛設，多半是沒人消費的 replication slot 釘住 restart_lsn。本文拆三個保留機制、wal_status 四狀態與兩個保險絲的取捨，附可重現 SQL。","datePublished":"2026-12-22T01:16:00.000Z","dateModified":"2026-12-31T01:16:00.000Z","wordCount":3295,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,replication slot,pg_replication_slots,restart_lsn,confirmed_flush_lsn,max_slot_wal_keep_size,idle_replication_slot_timeout,wal_status,catalog_xmin,WAL retention,logical decoding,CDC","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-replication-slot-wal-retention-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"WAL","item":"https://isdaniel.github.io/categories/PostgreSQL/WAL/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Replication Slot 深度解析：為什麼 pg_wal 塞爆磁碟、VACUUM 也跟著停下來","item":"https://isdaniel.github.io/postgresql-replication-slot-wal-retention-deep-dive/"}]}]}</script>
 </head>
 
 <body itemscope itemtype="http://schema.org/WebPage">
@@ -184,7 +184,7 @@
   </li>
         <li class="menu-item menu-item-tags">
 
-    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">177</span></a>
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">178</span></a>
 
   </li>
         <li class="menu-item menu-item-categories">
@@ -194,7 +194,7 @@
   </li>
         <li class="menu-item menu-item-archives">
 
-    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">154</span></a>
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">155</span></a>
 
   </li>
         <li class="menu-item menu-item-english">
@@ -278,7 +278,7 @@
                   <i class="fa fa-calendar-check-o"></i>
                 </span>
                 <span class="post-meta-item-text">更新於</span>
-                <time title="修改時間：2026-12-27 16:49:00" datetime="2026-12-27T16:49:00+08:00">2026-12-27</time>
+                <time title="修改時間：2026-12-31 09:16:00" datetime="2026-12-31T09:16:00+08:00">2026-12-31</time>
               </span>
             <span class="post-meta-item">
               <span class="post-meta-item-icon">
@@ -314,14 +314,14 @@
                 <i class="fa fa-file-word-o"></i>
               </span>
                 <span class="post-meta-item-text">文章字數：</span>
-              <span>8.1k</span>
+              <span>8.3k</span>
             </span>
             <span class="post-meta-item" title="所需閱讀時間">
               <span class="post-meta-item-icon">
                 <i class="fa fa-clock-o"></i>
               </span>
                 <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
-              <span>7 分鐘</span>
+              <span>8 分鐘</span>
             </span>
             <div class="post-description">pg_wal 一直長、max_wal_size 形同虛設，多半是沒人消費的 replication slot 釘住 restart_lsn。本文拆三個保留機制、wal_status 四狀態與兩個保險絲的取捨，附可重現 SQL。</div>
 
@@ -479,6 +479,7 @@
 </ul>
 <p>延伸閱讀：<a href="/postgresql-checkpoint-full-page-writes-wal-amplification/">PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？</a> — slot 決定 WAL 能回收到哪，checkpoint 則決定 WAL 產生多快；FPI 是產生側的放大源，兩個問題要分開量。</p>
 <p>延伸閱讀：<a href="/postgresql-snapshot-xmin-horizon-deep-dive/">PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？</a> — slot 釘住的 xmin&#x2F;catalog_xmin 與長交易的 backend_xmin 是同一條 horizon，本文拆 snapshot 三元組與四類釘子。</p>
+<p>延伸閱讀：<a href="/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/">PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？</a> — slot 釘住的 <code>catalog_xmin</code> 正是 SnapBuild 還原歷史 catalog 需要的邊界，本文拆 decode &#x2F; ReorderBuffer &#x2F; SnapBuild 如何把交錯 WAL 重組成 commit 順序事件。</p>
 <h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
 <li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/view-pg-replication-slots.html">PostgreSQL 文件：pg_replication_slots</a></li>
 <li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-replication.html">PostgreSQL 文件：Replication 設定（max_slot_wal_keep_size &#x2F; idle_replication_slot_timeout）</a></li>
@@ -497,6 +498,10 @@
     <li class="popular-posts-item">
       <div class="popular-posts-title"><a href="/postgresql-replication-slot-wal-retention-deep-dive-en/" rel="bookmark">PostgreSQL Replication Slots Deep Dive: Why pg_wal Fills the Disk and VACUUM Stalls With It</a></div>
         <div class="popular-posts-excerpt"><p>pg_wal keeps growing and max_wal_size seems ignored? An unconsumed replication slot is pinning restart_lsn. Three retention mechanisms, wal_status, and both safety valves.</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/" rel="bookmark">PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？</a></div>
+        <div class="popular-posts-excerpt"><p>WAL 裡是交錯寫入的物理紀錄，consumer 拿到的卻是依 commit 順序排列的 row 事件。本文拆 decode.c、ReorderBuffer 與 SnapBuild 三個模組如何重組交易、還原歷史 catalog、處理大交易 spill 與 streaming，附 test_decoding 可重現實驗。</p></div>
     </li>
     <li class="popular-posts-item">
       <div class="popular-posts-title"><a href="/pg-walstream-rust-postgresql-wal-streaming/" rel="bookmark">pg-walstream: High-Performance PostgreSQL WAL Streaming in Rust</a></div>
@@ -521,10 +526,6 @@
     <li class="popular-posts-item">
       <div class="popular-posts-title"><a href="/postgresql-autovacuum/" rel="bookmark">Postgresql AutoVacuum 介紹</a></div>
         <div class="popular-posts-excerpt"><p>深入介紹 PostgreSQL AutoVacuum 機制，解析 dead tuple 回收、MVCC 與 autovacuum worker 運作原理，了解為什麼 AutoVacuum 是 PostgreSQL 最重要的背景維護機制</p></div>
-    </li>
-    <li class="popular-posts-item">
-      <div class="popular-posts-title"><a href="/postgresql-btree-deduplication-index-bloat-deep-dive/" rel="bookmark">PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價</a></div>
-        <div class="popular-posts-excerpt"><p>低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。</p></div>
     </li>
   </ul>
 <div style="text-align: center;">
@@ -658,7 +659,7 @@
       <div class="site-state-item site-state-posts">
           <a href="/archives/">
         
-          <span class="site-state-item-count">154</span>
+          <span class="site-state-item-count">155</span>
           <span class="site-state-item-name">文章</span>
         </a>
       </div>
@@ -671,7 +672,7 @@
       <div class="site-state-item site-state-tags">
             <a href="/tags/">
           
-        <span class="site-state-item-count">177</span>
+        <span class="site-state-item-count">178</span>
         <span class="site-state-item-name">標籤</span></a>
       </div>
   </nav>
@@ -725,12 +726,12 @@ Certifications：
     <span class="post-meta-item-icon">
       <i class="fa fa-area-chart"></i>
     </span>
-    <span title="總字數">920k</span>
+    <span title="總字數">929k</span>
     <span class="post-meta-divider">|</span>
     <span class="post-meta-item-icon">
       <i class="fa fa-coffee"></i>
     </span>
-    <span title="所需總閱讀時間">13:57</span>
+    <span title="所需總閱讀時間">14:04</span>
 </div>
   <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
   </div>
