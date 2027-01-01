@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="每個 backend 只在 shared memory 公告 64 個 subxid；超過後，其他 session 的可見性判斷被迫查 pg_subtrans SLRU。本文拆 overflow 機制、隱形 subtransaction 來源與判讀 SQL，附可重現實驗。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="每個 backend 只在 shared memory 公告 64 個 subxid；超過後，其他 session 的可見性判斷被迫查 pg_subtrans SLRU。本文拆 overflow 機制、隱形 subtransaction 來源與判讀 SQL，附可重現實驗。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-subtransaction-overflow-pg-subtrans-deep-dive.png">
+<meta property="article:published_time" content="2027-01-01T01:16:00.000Z">
+<meta property="article:modified_time" content="2027-01-01T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Internals">
+<meta property="article:tag" content="MVCC">
+<meta property="article:tag" content="Performance">
+<meta property="article:tag" content="PostgreSQL">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-subtransaction-overflow-pg-subtrans-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？ | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,subtransaction,savepoint,subxid overflow,pg_subtrans,SubtransSLRU,PGPROC_MAX_CACHED_SUBXIDS,PL/pgSQL EXCEPTION,pg_stat_slru,subtransaction_buffers,MVCC">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/"},"headline":"PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？","description":"每個 backend 只在 shared memory 公告 64 個 subxid；超過後，其他 session 的可見性判斷被迫查 pg_subtrans SLRU。本文拆 overflow 機制、隱形 subtransaction 來源與判讀 SQL，附可重現實驗。","datePublished":"2027-01-01T01:16:00.000Z","dateModified":"2027-01-01T01:16:00.000Z","wordCount":3030,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,subtransaction,savepoint,subxid overflow,pg_subtrans,SubtransSLRU,PGPROC_MAX_CACHED_SUBXIDS,PL/pgSQL EXCEPTION,pg_stat_slru,subtransaction_buffers,MVCC","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-subtransaction-overflow-pg-subtrans-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Internals","item":"https://isdaniel.github.io/categories/PostgreSQL/Internals/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？","item":"https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">178</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">83</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">156</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2027-01-01 09:16:00" datetime="2027-01-01T09:16:00+08:00">2027-01-01</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Internals/" rel="index"><span>Internals</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-subtransaction-overflow-pg-subtrans-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>6.4k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>6 分鐘</span>
+            </span>
+            <div class="post-description">每個 backend 只在 shared memory 公告 64 個 subxid；超過後，其他 session 的可見性判斷被迫查 pg_subtrans SLRU。本文拆 overflow 機制、隱形 subtransaction 來源與判讀 SQL，附可重現實驗。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-subtransaction-overflow-pg-subtrans-deep-dive.png">
+        </div>
+        <h2 id="前言：慢的不是那支批次，是一起陪跑的-OLTP"><a href="#前言：慢的不是那支批次，是一起陪跑的-OLTP" class="headerlink" title="前言：慢的不是那支批次，是一起陪跑的 OLTP"></a>前言：慢的不是那支批次，是一起陪跑的 OLTP</h2><p>有一類 PostgreSQL 事故的形狀很固定：某支夜間批次或匯入程式跑起來之後，線上 OLTP 查詢全面變慢，<code>pg_stat_activity</code> 裡一堆 session 卡在 <code>LWLock</code> 的 <code>SubtransSLRU</code> &#x2F; <code>SubtransBuffer</code> 等待，但慢查詢本身的執行計畫完全正常、也沒碰到熱門列鎖。最後追到的元兇，往往是一支在單一交易裡開了成千上萬個 subtransaction 的程式——而它自己可能跑得好好的，付代價的是其他所有人。</p>
+<p>站內的 <a href="/postgresql-snapshot-xmin-horizon-deep-dive/">Snapshot 與 xmin Horizon 深度解析</a> 講了 snapshot 如何用 xmin&#x2F;xmax&#x2F;xip 名單判斷可見性；<a href="/postgresql-xid-wraparound-freeze-deep-dive/">XID Wraparound 深度解析</a> 講 XID 的環形比較與 freeze。本文補中間缺的一塊：<strong>subtransaction 的 XID 不在 snapshot 名單上時，可見性判斷要去哪裡查、為什麼查起來那麼貴。</strong></p>
+<p>先講結論：</p>
+<ul>
+<li><strong>每個 backend 只在 shared memory 公告 64 個 subxid</strong>（原始碼常數 <code>PGPROC_MAX_CACHED_SUBXIDS</code>）。這是為了讓 snapshot 掃描便宜：取 snapshot 時掃一遍 ProcArray 就能收集所有進行中的 XID。</li>
+<li><strong>第 65 個有寫入的 subtransaction 讓該 backend 進入 overflow 狀態</strong>。之後其他 session 遇到「不在名單上的 XID」時，不能再假設它已結束，必須去查 <code>pg_subtrans</code> SLRU 找它的父交易，再判斷父交易的狀態。成本由全庫的可見性判斷共同承擔。</li>
+<li><strong>Subtransaction 多半是隱形的</strong>：<code>SAVEPOINT</code> 之外，每個 PL&#x2F;pgSQL <code>BEGIN ... EXCEPTION</code> 區塊、ORM 的 nested transaction、JDBC 的 autosave 都會開。逐列包 EXCEPTION 的匯入迴圈，是最常見的 overflow 來源。</li>
+<li><strong>PG17 的 <code>subtransaction_buffers</code> 只能緩解、不能根治</strong>：它放大 SLRU 快取、減少 I&#x2F;O，但 64 的公告上限沒有變。真正的修法是讓單一交易內的 subtransaction 數量回到 64 以下，或乾脆不要逐列開。</li>
+</ul>
+<h2 id="一、Subtransaction-從哪裡來：你沒寫-SAVEPOINT，不代表沒有"><a href="#一、Subtransaction-從哪裡來：你沒寫-SAVEPOINT，不代表沒有" class="headerlink" title="一、Subtransaction 從哪裡來：你沒寫 SAVEPOINT，不代表沒有"></a>一、Subtransaction 從哪裡來：你沒寫 SAVEPOINT，不代表沒有</h2><p>Subtransaction 是交易內的巢狀單位：可以單獨 commit（release）或 abort（rollback to savepoint），父交易不受影響。它的來源比想像中多：</p>
+<table>
+<thead>
+<tr>
+<th>來源</th>
+<th>觸發方式</th>
+<th>常見場景</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>明確的 <code>SAVEPOINT</code></td>
+<td>SQL 指令</td>
+<td>應用層手動控制部分 rollback</td>
+</tr>
+<tr>
+<td>PL&#x2F;pgSQL <code>EXCEPTION</code> 區塊</td>
+<td>進入帶 <code>EXCEPTION</code> 的 <code>BEGIN ... END</code></td>
+<td>逐列 <code>INSERT</code> 包例外處理、跳過重複鍵</td>
+</tr>
+<tr>
+<td>ORM nested transaction</td>
+<td>框架在已開交易內再開交易時轉成 savepoint</td>
+<td>Spring <code>Propagation.NESTED</code>、Django <code>atomic()</code> 巢狀區塊</td>
+</tr>
+<tr>
+<td>JDBC autosave</td>
+<td><code>autosave=always</code> 每句 SQL 前自動下 savepoint</td>
+<td>想模擬其他資料庫的 statement-level rollback</td>
+</tr>
+</tbody></table>
+<p>兩個關鍵細節決定了它什麼時候開始花錢：</p>
+<ol>
+<li><strong>只有寫入才分配 subxid</strong>。唯讀的 subtransaction 不占 XID；一旦它（或它的子層）寫入資料、取得列鎖，就分配一個真實的 XID 並寫進 tuple header。換句話說，純查詢的 EXCEPTION 區塊相對便宜，逐列寫入的迴圈才是問題。</li>
+<li><strong>Release 不等於消失</strong>。Subtransaction commit 後，它寫入的 tuple 上留著它的 subxid，其他 session 判斷可見性時仍需要知道「這個 subxid 屬於哪個頂層交易、那個交易結束了沒」。所以計數是「這個頂層交易累積開過多少有寫入的 subtransaction」，不是「同時巢狀幾層」——迴圈裡逐列開、逐列 release，照樣在第 65 列 overflow。這是最多人誤判的一點。</li>
+</ol>
+<h2 id="二、64-的由來：snapshot-名單的空間預算"><a href="#二、64-的由來：snapshot-名單的空間預算" class="headerlink" title="二、64 的由來：snapshot 名單的空間預算"></a>二、64 的由來：snapshot 名單的空間預算</h2><p><a href="/postgresql-snapshot-xmin-horizon-deep-dive/">Snapshot 篇</a>說過，snapshot 的 <code>xip</code> 名單來自掃描 ProcArray：每個 backend 在自己的 <code>PGPROC</code> 結構裡公告目前的頂層 XID 與 subxid 陣列。<code>src/include/storage/proc.h</code> 裡的註解把取捨寫得很白：</p>
+<ul>
+<li>每個 backend 公告最多 <code>PGPROC_MAX_CACHED_SUBXIDS</code>（64）個未 abort 的 subxid，其他 backend 必須把這些 XID 視為進行中。</li>
+<li>如果沒有任何 backend overflow，snapshot 掃描就能斷定「不在名單上的 XID 不是進行中交易」，可見性判斷到此結束。</li>
+<li>一旦有人 overflow，這個斷定失效：名單外的 XID 可能是一個沒被公告的 subxid，必須另行查證。</li>
+</ul>
+<p>為什麼不把 64 改大？因為這個陣列在每個 backend 的 <code>PGPROC</code> 裡、每次取 snapshot 都要掃。連線數上千時，陣列每大一格，<code>GetSnapshotData()</code> 掃描 ProcArray 的成本就線性增加，而且這是<strong>每句查詢都要付</strong>的成本。64 是「讓絕大多數交易裝得下、又不拖慢所有人的 snapshot」這個取捨的結果，它是編譯期常數，沒有 GUC 可以調。</p>
+<h2 id="三、Overflow-之後：pg-subtrans-與全庫買單"><a href="#三、Overflow-之後：pg-subtrans-與全庫買單" class="headerlink" title="三、Overflow 之後：pg_subtrans 與全庫買單"></a>三、Overflow 之後：pg_subtrans 與全庫買單</h2><p><code>pg_subtrans</code> 是 SLRU（Simple LRU）管理的對照表，記錄每個 subxid 的父 XID（<code>src/backend/access/transam/subtrans.c</code>）。它只需要記住「還開著的交易」的關係，交易結束後對應頁面就可以回收截斷，所以它不是 WAL 的一部分、也不需要 crash 後完整還原。</p>
+<p>Overflow 發生後，可見性判斷的路徑變成：</p>
+<ol>
+<li>讀到 tuple header 的 <code>xmin</code>，發現它不在 snapshot 的 <code>xip</code> 名單、也不是已知的頂層交易。</li>
+<li>查 <code>pg_subtrans</code>，沿父鏈往上找到頂層交易（<code>SubTransGetTopmostTransaction()</code>）。</li>
+<li>用頂層交易的狀態（進行中 &#x2F; 已 commit &#x2F; 已 abort）決定這列可不可見。</li>
+</ol>
+<p>貴的地方在第 2 步的三個放大器：</p>
+<ul>
+<li><strong>頻率</strong>：這不是偶爾查一次。只要 overflow 的交易還開著、它寫過的列被其他查詢掃到，每一列都可能觸發查詢；高並發 OLTP 每秒取成千上萬次 snapshot，查證路徑被反覆走。</li>
+<li><strong>競爭</strong>：SLRU 快取由 LWLock 保護。PG17 之前 <code>pg_subtrans</code> 是固定大小（32 個 buffer）加單一鎖，所有 backend 擠同一把鎖，等待事件就是 <code>SubtransSLRU</code>；快取沒命中要讀磁碟時則是 <code>SubtransBuffer</code>。</li>
+<li><strong>範圍</strong>：overflow 是一個 backend 的狀態，但查證成本由其他所有 backend 承擔。批次程式自己可能毫無感覺，OLTP 卻全面排隊——這正是前言那個事故形狀的機制原因。Hot standby 上同理：primary 的 overflow 狀態會隨 running transactions 資訊傳到 standby，standby 的唯讀查詢一樣要走查證路徑。</li>
+</ul>
+<p>PG17 改善了後半段：新增 <code>subtransaction_buffers</code> 參數（預設 <code>0</code> 表示自動，取 <code>shared_buffers / 512</code>、夾在 16 到 1024 個 block 之間，需重啟生效），SLRU 鎖也改成分 bank 的多把鎖。效果是快取命中率提高、鎖競爭下降；但公告上限仍是 64，overflow 的查證路徑依然存在。把它當止痛藥可以，當根治不行。</p>
+<h2 id="四、怎麼確認是它：三個觀測點"><a href="#四、怎麼確認是它：三個觀測點" class="headerlink" title="四、怎麼確認是它：三個觀測點"></a>四、怎麼確認是它：三個觀測點</h2><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 1. 等待事件分佈：SubtransSLRU / SubtransBuffer 成堆就是簽名</span></span><br><span class="line"><span class="keyword">SELECT</span> wait_event_type, wait_event, <span class="built_in">count</span>(<span class="operator">*</span>)</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> state <span class="operator">=</span> <span class="string">&#x27;active&#x27;</span></span><br><span class="line"><span class="keyword">GROUP</span> <span class="keyword">BY</span> <span class="number">1</span>, <span class="number">2</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> <span class="built_in">count</span>(<span class="operator">*</span>) <span class="keyword">DESC</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 2. SLRU 活動量（PG13+）：看兩次取樣的增量，blks_read 成長代表在付磁碟 I/O</span></span><br><span class="line"><span class="keyword">SELECT</span> name, blks_zeroed, blks_hit, blks_read, blks_written</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_slru</span><br><span class="line"><span class="keyword">WHERE</span> name <span class="operator">=</span> <span class="string">&#x27;Subtrans&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 3. 找嫌疑犯：overflow 需要長交易承載，通常是最老的那幾個寫入交易</span></span><br><span class="line"><span class="keyword">SELECT</span> pid, now() <span class="operator">-</span> xact_start <span class="keyword">AS</span> xact_age, state, <span class="keyword">left</span>(query, <span class="number">80</span>) <span class="keyword">AS</span> query</span><br><span class="line"><span class="keyword">FROM</span> pg_stat_activity</span><br><span class="line"><span class="keyword">WHERE</span> backend_xid <span class="keyword">IS</span> <span class="keyword">NOT NULL</span></span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> xact_start</span><br><span class="line">LIMIT <span class="number">10</span>;</span><br></pre></td></tr></table></figure>
+
+<p>判讀順序：先看等待事件確認是 Subtrans 家族，再看 <code>pg_stat_slru</code> 增量確認查證量，最後用最老寫入交易定位程式。注意 <code>pg_stat_slru</code> 是累計計數器，要比增量不要看絕對值；嫌疑犯的 query 文字常常只看得到外層呼叫（例如一支 <code>CALL import_proc()</code>），真正逐列開 EXCEPTION 的迴圈在函數裡面，要去讀函數定義。</p>
+<h2 id="五、可重現實驗：70-列就-overflow"><a href="#五、可重現實驗：70-列就-overflow" class="headerlink" title="五、可重現實驗：70 列就 overflow"></a>五、可重現實驗：70 列就 overflow</h2><p>以下在測試實例執行，不附實測輸出，數字以你的環境為準。重點是觀察「逐列 release 也照樣 overflow」與 SLRU 計數器變化：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE TABLE</span> subxact_demo (id <span class="type">int</span> <span class="keyword">PRIMARY KEY</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 取樣前</span></span><br><span class="line"><span class="keyword">SELECT</span> blks_hit, blks_read <span class="keyword">FROM</span> pg_stat_slru <span class="keyword">WHERE</span> name <span class="operator">=</span> <span class="string">&#x27;Subtrans&#x27;</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 單一交易內逐列開 EXCEPTION 區塊（每個區塊 = 一個 subtransaction）</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line">DO $$</span><br><span class="line"><span class="keyword">BEGIN</span></span><br><span class="line">  <span class="keyword">FOR</span> i <span class="keyword">IN</span> <span class="number">1.</span><span class="number">.200</span> LOOP</span><br><span class="line">    <span class="keyword">BEGIN</span></span><br><span class="line">      <span class="keyword">INSERT INTO</span> subxact_demo <span class="keyword">VALUES</span> (i);</span><br><span class="line">    EXCEPTION <span class="keyword">WHEN</span> unique_violation <span class="keyword">THEN</span></span><br><span class="line">      <span class="keyword">NULL</span>;  <span class="comment">-- 跳過重複：最常見的逐列例外處理寫法</span></span><br><span class="line">    <span class="keyword">END</span>;</span><br><span class="line">  <span class="keyword">END</span> LOOP;</span><br><span class="line"><span class="keyword">END</span> $$;</span><br><span class="line"><span class="comment">-- 此交易尚未 commit，已開 200 個有寫入的 subtransaction，遠超 64</span></span><br></pre></td></tr></table></figure>
+
+<p>此時在另一個 session 查詢這張表（或任何會掃到這些列的查詢），可見性判斷就要走 <code>pg_subtrans</code> 查證；回到第一個 session commit 後再取樣 <code>pg_stat_slru</code>，比較 <code>blks_hit</code> &#x2F; <code>blks_read</code> 增量。對照組是把同一批資料改成 set-based 寫法，完全不開 subtransaction：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">INSERT INTO</span> subxact_demo</span><br><span class="line"><span class="keyword">SELECT</span> generate_series(<span class="number">1</span>, <span class="number">200</span>)</span><br><span class="line"><span class="keyword">ON</span> CONFLICT (id) DO NOTHING;</span><br></pre></td></tr></table></figure>
+
+<p>同樣的「跳過重複」語意，<code>ON CONFLICT DO NOTHING</code> 不需要 subtransaction，也不需要逐列往返。這是把逐列 EXCEPTION 改掉的第一選擇；只有錯誤種類無法用 <code>ON CONFLICT</code> 表達（例如要記錄失敗原因、或錯誤來自其他約束）時，才需要保留例外處理——那時把 EXCEPTION 區塊移到批次層級（一批一個、失敗整批處理），而不是逐列一個。</p>
+<h2 id="六、修法排序：先消滅，再分批，最後調參數"><a href="#六、修法排序：先消滅，再分批，最後調參數" class="headerlink" title="六、修法排序：先消滅，再分批，最後調參數"></a>六、修法排序：先消滅，再分批，最後調參數</h2><ol>
+<li><strong>消滅逐列 subtransaction</strong>：跳過重複用 <code>ON CONFLICT</code>；先驗證後寫入改成 set-based 的 <code>INSERT ... SELECT ... WHERE NOT EXISTS</code>；ORM 的 nested transaction 檢查是否真的需要部分 rollback，不需要就關掉巢狀。</li>
+<li><strong>把長交易切小</strong>：匯入&#x2F;批次程式每 N 列 commit 一次，讓每個頂層交易的 subtransaction 累積量壓在 64 以下，也順便縮短 <a href="/postgresql-snapshot-xmin-horizon-deep-dive/">xmin horizon</a> 的釘住時間。切批大小要同時考慮 subtransaction 數量，不只是列數。</li>
+<li><strong>EXCEPTION 區塊上移</strong>：真的需要例外處理時，一個區塊包一批，失敗時整批降級處理（例如改逐列重試那一批），正常路徑不付 subtransaction 成本。</li>
+<li><strong>關掉 autosave 類設定</strong>：JDBC <code>autosave=always</code> 是每句 SQL 一個 savepoint，在長交易裡等於保證 overflow；需要 statement-level rollback 的場景先評估改寫法，而不是開這個開關。</li>
+<li><strong>最後才是參數</strong>：PG17+ 可調高 <code>subtransaction_buffers</code>（需重啟）緩解 SLRU 壓力；PG16 以前沒有這個參數。這一步只在前四步做完仍有壓力時才考慮。</li>
+</ol>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> 監控 <code>pg_stat_activity</code> 的 <code>SubtransSLRU</code> &#x2F; <code>SubtransBuffer</code> 等待與 <code>pg_stat_slru</code> 中 <code>Subtrans</code> 的增量；兩者一起出現就是 overflow 事故的簽名。</li>
+<li><input disabled="" type="checkbox"> 程式碼審查時搜尋逐列 <code>EXCEPTION</code> 區塊、迴圈內的 <code>SAVEPOINT</code>、ORM nested transaction 與 JDBC autosave 設定——這四處是隱形 subtransaction 的全部主要來源。</li>
+<li><input disabled="" type="checkbox"> 記住計數方式：單一頂層交易累積的有寫入 subtransaction 超過 64 就 overflow，逐列 release 不重置計數；只有 commit 頂層交易才清零。</li>
+<li><input disabled="" type="checkbox"> 批次切分同時受列數與 subtransaction 數約束；切批後確認每批 subtransaction 量在 64 以下。</li>
+<li><input disabled="" type="checkbox"> 跳過重複優先用 <code>ON CONFLICT DO NOTHING</code>，不要用逐列例外處理模擬。</li>
+<li><input disabled="" type="checkbox"> Hot standby 查詢變慢時，把 primary 的長交易與 overflow 一併排查，不要只看 standby 本身。</li>
+<li><input disabled="" type="checkbox"> PG17+ 調 <code>subtransaction_buffers</code> 前先確認已做完消滅與分批；它緩解 SLRU，不改變 64 的公告上限。</li>
+</ul>
+<p>Subtransaction 的設計本身沒有問題：它用 64 格公告陣列換取便宜的 snapshot，讓絕大多數交易完全無感。問題出在逐列例外處理這類寫法把「偶爾用一次的部分 rollback」變成「每列用一次」，越過預算後成本又由全庫分攤。理解 64 這個數字守護的是什麼，<code>SubtransSLRU</code> 就從神秘等待事件變成明確的程式碼訊號。更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>；整體排查順序見 <a href="/postgresql-performance-troubleshooting-playbook/">PostgreSQL 效能調校實戰</a>。</p>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/sql-savepoint.html">PostgreSQL 18 Documentation — Savepoints</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/plpgsql-control-structures.html">PostgreSQL 18 Documentation — PL&#x2F;pgSQL Error Trapping</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/monitoring-stats.html">PostgreSQL 18 Documentation — pg_stat_slru</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/runtime-config-resource.html">PostgreSQL 18 Documentation — subtransaction_buffers</a></li>
+<li>原始碼：<code>src/include/storage/proc.h</code>（<code>PGPROC_MAX_CACHED_SUBXIDS</code> 與公告陣列）、<code>src/backend/access/transam/subtrans.c</code>（<code>pg_subtrans</code> SLRU 與父鏈查詢）、<code>src/backend/storage/ipc/procarray.c</code>（snapshot 掃描與 overflow 判定）</li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/">https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-snapshot-xmin-horizon-deep-dive/" rel="bookmark">PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？</a></div>
+        <div class="popular-posts-excerpt"><p>Snapshot 不是資料副本，而是 xmin/xmax/xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-btree-deduplication-index-bloat-deep-dive/" rel="bookmark">PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價</a></div>
+        <div class="popular-posts-excerpt"><p>低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-lock-manager-deadlock-pg-locks-deep-dive/" rel="bookmark">PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？</a></div>
+        <div class="popular-posts-excerpt"><p>一個 ALTER TABLE 等不到鎖，後面的 SELECT 卻全部卡住——這不是 bug，是 lock queue 的公平性。本文拆 8 種 table lock mode、4 種 row lock、wait queue 的 soft block、deadlock 偵測與 pg_locks 判讀，附三 session 可重現實驗。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/" rel="bookmark">PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫</a></div>
+        <div class="popular-posts-excerpt"><p>EXPLAIN 預估 rows 差一百倍時，問題通常不在 cost 參數，而在統計資訊。本文拆 ANALYZE 的抽樣、MCV、histogram、n_distinct 與 extended statistics，附可重現 SQL 與判讀方法。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-shared-buffers-clock-sweep-deep-dive/" rel="bookmark">PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？</a></div>
+        <div class="popular-posts-excerpt"><p>shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache/pg_stat_io 判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-checkpoint-full-page-writes-wal-amplification/" rel="bookmark">PostgreSQL Checkpoint 與 Full Page Writes：為什麼改一列，WAL 卻寫了 8KB？</a></div>
+        <div class="popular-posts-excerpt"><p>Checkpoint 之後，每頁第一次被改都要把整頁 8KB 寫進 WAL（full page image），這是 WAL 放大的主要來源。本文拆 torn page、redo point、觸發條件與 pg_stat_wal/pg_stat_checkpointer 的判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-hotupdate-vacuum/" rel="bookmark">postgresql HOT (heap only tuple) update 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL HOT (Heap Only Tuple) update：同 page 新版本如何免新增索引項目、fillfactor 為什麼決定 HOT 成敗、如何用 n_tup_hot_upd / n_tup_newpage_upd 量測 HOT 比例，以及 PG16 起 BRIN summarizing index 不再擋 HOT 的例外</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/" rel="bookmark">PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？</a></div>
+        <div class="popular-posts-excerpt"><p>WAL 裡是交錯寫入的物理紀錄，consumer 拿到的卻是依 commit 順序排列的 row 事件。本文拆 decode.c、ReorderBuffer 與 SnapBuild 三個模組如何重組交易、還原歷史 catalog、處理大交易 spill 與 streaming，附 test_decoding 可重現實驗。</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance/" rel="tag"># Performance</a>
+              <a href="/tags/Internals/" rel="tag"># Internals</a>
+              <a href="/tags/MVCC/" rel="tag"># MVCC</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-logical-decoding-reorder-buffer-snapbuild-deep-dive/" rel="prev" title="PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Logical Decoding 深度解析：WAL 明明是物理紀錄，CDC 事件是怎麼被「重組」出來的？
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9A%E6%85%A2%E7%9A%84%E4%B8%8D%E6%98%AF%E9%82%A3%E6%94%AF%E6%89%B9%E6%AC%A1%EF%BC%8C%E6%98%AF%E4%B8%80%E8%B5%B7%E9%99%AA%E8%B7%91%E7%9A%84-OLTP"><span class="nav-number">1.</span> <span class="nav-text">前言：慢的不是那支批次，是一起陪跑的 OLTP</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81Subtransaction-%E5%BE%9E%E5%93%AA%E8%A3%A1%E4%BE%86%EF%BC%9A%E4%BD%A0%E6%B2%92%E5%AF%AB-SAVEPOINT%EF%BC%8C%E4%B8%8D%E4%BB%A3%E8%A1%A8%E6%B2%92%E6%9C%89"><span class="nav-number">2.</span> <span class="nav-text">一、Subtransaction 從哪裡來：你沒寫 SAVEPOINT，不代表沒有</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%8164-%E7%9A%84%E7%94%B1%E4%BE%86%EF%BC%9Asnapshot-%E5%90%8D%E5%96%AE%E7%9A%84%E7%A9%BA%E9%96%93%E9%A0%90%E7%AE%97"><span class="nav-number">3.</span> <span class="nav-text">二、64 的由來：snapshot 名單的空間預算</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81Overflow-%E4%B9%8B%E5%BE%8C%EF%BC%9Apg-subtrans-%E8%88%87%E5%85%A8%E5%BA%AB%E8%B2%B7%E5%96%AE"><span class="nav-number">4.</span> <span class="nav-text">三、Overflow 之後：pg_subtrans 與全庫買單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81%E6%80%8E%E9%BA%BC%E7%A2%BA%E8%AA%8D%E6%98%AF%E5%AE%83%EF%BC%9A%E4%B8%89%E5%80%8B%E8%A7%80%E6%B8%AC%E9%BB%9E"><span class="nav-number">5.</span> <span class="nav-text">四、怎麼確認是它：三個觀測點</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E5%AF%A6%E9%A9%97%EF%BC%9A70-%E5%88%97%E5%B0%B1-overflow"><span class="nav-number">6.</span> <span class="nav-text">五、可重現實驗：70 列就 overflow</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E4%BF%AE%E6%B3%95%E6%8E%92%E5%BA%8F%EF%BC%9A%E5%85%88%E6%B6%88%E6%BB%85%EF%BC%8C%E5%86%8D%E5%88%86%E6%89%B9%EF%BC%8C%E6%9C%80%E5%BE%8C%E8%AA%BF%E5%8F%83%E6%95%B8"><span class="nav-number">7.</span> <span class="nav-text">六、修法排序：先消滅，再分批，最後調參數</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">156</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">83</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">178</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2027</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">935k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">14:10</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/";
+    this.page.identifier = "postgresql-subtransaction-overflow-pg-subtrans-deep-dive/";
+    this.page.title = "PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
