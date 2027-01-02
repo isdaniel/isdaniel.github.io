@@ -1,0 +1,761 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=2">
+<meta name="theme-color" content="#222">
+<meta name="generator" content="Hexo 8.1.2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/images/apple-touch-icon-next.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="/images/favicon-32x32-next.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="/images/favicon-16x16-next.png">
+  <link rel="mask-icon" href="/images/logo.svg" color="#222">
+  <meta name="google-site-verification" content="B1Arsk082X06o3qvKP_qic1VrLSMoObkZ5neSPLhBVs">
+  <meta name="msvalidate.01" content="403A0439B14E6B3CB803CE7ADE4234FB">
+
+<link rel="stylesheet" href="/css/main.css">
+
+
+<link rel="stylesheet" href="/lib/font-awesome/css/font-awesome.min.css">
+
+<script id="hexo-configurations">
+    var NexT = window.NexT || {};
+    var CONFIG = {"hostname":"isdaniel.github.io","root":"/","scheme":"Gemini","version":"7.7.2","exturl":false,"sidebar":{"position":"left","display":"post","padding":18,"offset":12,"onmobile":false},"copycode":{"enable":false,"show_result":false,"style":null},"back2top":{"enable":true,"sidebar":false,"scrollpercent":false},"bookmark":{"enable":false,"color":"#222","save":"auto"},"fancybox":false,"mediumzoom":false,"lazyload":true,"pangu":false,"comments":{"style":"tabs","active":null,"storage":true,"lazyload":false,"nav":null},"algolia":{"hits":{"per_page":10},"labels":{"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}},"localsearch":{"enable":true,"trigger":"auto","top_n_per_article":1,"unescape":false,"preload":false},"motion":{"enable":true,"async":false,"transition":{"post_block":"fadeIn","post_header":"slideDownIn","post_body":"slideDownIn","coll_header":"slideLeftIn","sidebar":"slideUpIn"}},"path":"search.xml"};
+  </script>
+
+  
+<meta name="description" content="Prepared transaction 沒有 session、沒有 pid，卻握著鎖、釘住 xmin horizon，連 crash 重啟都清不掉。本文拆兩階段提交的狀態落地機制、孤兒交易的判讀 SQL 與處置決策，附可重現實驗。">
+<meta property="og:type" content="article">
+<meta property="og:title" content="PostgreSQL Prepared Transaction 深度解析：一筆被遺忘的 PREPARE TRANSACTION，如何凍住全庫 VACUUM？">
+<meta property="og:url" content="https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/">
+<meta property="og:site_name" content="石頭的coding之路">
+<meta property="og:description" content="Prepared transaction 沒有 session、沒有 pid，卻握著鎖、釘住 xmin horizon，連 crash 重啟都清不掉。本文拆兩階段提交的狀態落地機制、孤兒交易的判讀 SQL 與處置決策，附可重現實驗。">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:image" content="https://isdaniel.github.io/images/og/postgresql-prepared-transaction-two-phase-commit-deep-dive.png">
+<meta property="article:published_time" content="2027-01-02T01:16:00.000Z">
+<meta property="article:modified_time" content="2027-01-02T01:16:00.000Z">
+<meta property="article:author" content="Daniel Shih">
+<meta property="article:tag" content="Internals">
+<meta property="article:tag" content="MVCC">
+<meta property="article:tag" content="Performance">
+<meta property="article:tag" content="PostgreSQL">
+<meta property="article:tag" content="Vacuum">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://isdaniel.github.io/images/og/postgresql-prepared-transaction-two-phase-commit-deep-dive.png">
+
+
+<link rel="canonical" href="https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/">
+
+
+<script id="page-configurations">
+  // https://hexo.io/docs/variables.html
+  CONFIG.page = {
+    sidebar: "",
+    isHome : false,
+    isPost : true
+  };
+</script>
+
+
+
+
+
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+
+
+<link rel="alternate" type="application/atom+xml" title="石頭的coding之路" href="https://isdaniel.github.io/atom.xml">
+
+
+
+
+
+
+
+<style>
+.use-motion .brand, .use-motion .site-title, .use-motion .site-subtitle,
+.use-motion .menu-item, .use-motion .post-block, .use-motion .post-header,
+.use-motion .post-body, .use-motion .pagination, .use-motion .comments,
+.use-motion .collection-header { opacity: 1 !important; }
+</style>
+
+  <title>PostgreSQL Prepared Transaction 深度解析：一筆被遺忘的 PREPARE TRANSACTION，如何凍住全庫 VACUUM？ | 石頭的coding之路</title>
+  
+    <script async src="https://www.googletagmanager.com/gtag/js?id=G-ZKF58CMZ8X"></script>
+    <script>
+      if (CONFIG.hostname === location.hostname) {
+        window.dataLayer = window.dataLayer || [];
+        function gtag(){dataLayer.push(arguments);}
+        gtag('js', new Date());
+        gtag('config', 'G-ZKF58CMZ8X');
+      }
+    </script>
+
+
+
+
+
+
+  <noscript>
+  <style>
+  .use-motion .brand,
+  .use-motion .menu-item,
+  .sidebar-inner,
+  .use-motion .post-block,
+  .use-motion .pagination,
+  .use-motion .comments,
+  .use-motion .post-header,
+  .use-motion .post-body,
+  .use-motion .collection-header { opacity: initial; }
+
+  .use-motion .site-title,
+  .use-motion .site-subtitle {
+    opacity: initial;
+    top: initial;
+  }
+
+  .use-motion .logo-line-before i { left: initial; }
+  .use-motion .logo-line-after i { right: initial; }
+  </style>
+</noscript>
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9964202165342528"
+     crossorigin="anonymous"></script>
+  <meta name="google-adsense-account" content="ca-pub-9964202165342528">
+
+<meta name="keywords" content="PostgreSQL,prepared transaction,two-phase commit,2PC,PREPARE TRANSACTION,COMMIT PREPARED,pg_prepared_xacts,max_prepared_transactions,pg_twophase,xmin horizon,VACUUM,XA">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","name":"石頭的coding之路","url":"https://isdaniel.github.io","description":"專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享","inLanguage":"zh-Hant-TW"},{"@type":"BlogPosting","@id":"https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/#article","mainEntityOfPage":{"@type":"WebPage","@id":"https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/"},"headline":"PostgreSQL Prepared Transaction 深度解析：一筆被遺忘的 PREPARE TRANSACTION，如何凍住全庫 VACUUM？","description":"Prepared transaction 沒有 session、沒有 pid，卻握著鎖、釘住 xmin horizon，連 crash 重啟都清不掉。本文拆兩階段提交的狀態落地機制、孤兒交易的判讀 SQL 與處置決策，附可重現實驗。","datePublished":"2027-01-02T01:16:00.000Z","dateModified":"2027-01-02T01:16:00.000Z","wordCount":3060,"author":{"@id":"https://isdaniel.github.io/about/#person"},"publisher":{"@id":"https://isdaniel.github.io/about/#person"},"url":"https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/","inLanguage":"zh-Hant-TW","articleSection":"PostgreSQL","keywords":"PostgreSQL,prepared transaction,two-phase commit,2PC,PREPARE TRANSACTION,COMMIT PREPARED,pg_prepared_xacts,max_prepared_transactions,pg_twophase,xmin horizon,VACUUM,XA","image":{"@type":"ImageObject","url":"https://isdaniel.github.io/images/og/postgresql-prepared-transaction-two-phase-commit-deep-dive.png"}},{"@type":"Person","@id":"https://isdaniel.github.io/about/#person","name":"Daniel Shih","url":"https://isdaniel.github.io/about/","jobTitle":"Software Engineer","knowsAbout":["PostgreSQL","Rust","C#","Database Internals","pgrx"],"sameAs":["https://github.com/isdaniel","https://stackoverflow.com/users/5176071/d-shih","https://www.linkedin.com/in/bing-shiu-shih-a63151b5/","https://crates.io/users/isdaniel"]},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Home","item":"https://isdaniel.github.io"},{"@type":"ListItem","position":2,"name":"PostgreSQL","item":"https://isdaniel.github.io/categories/PostgreSQL/"},{"@type":"ListItem","position":3,"name":"Internals","item":"https://isdaniel.github.io/categories/PostgreSQL/Internals/"},{"@type":"ListItem","position":4,"name":"PostgreSQL Prepared Transaction 深度解析：一筆被遺忘的 PREPARE TRANSACTION，如何凍住全庫 VACUUM？","item":"https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/"}]}]}</script>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage">
+  
+  <div class="container use-motion">
+    <div class="headband"></div>
+
+    <header class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-container">
+  <div class="site-nav-toggle">
+    <div class="toggle" aria-label="切換導航欄">
+      <span class="toggle-line toggle-line-first"></span>
+      <span class="toggle-line toggle-line-middle"></span>
+      <span class="toggle-line toggle-line-last"></span>
+    </div>
+  </div>
+
+  <div class="site-meta">
+
+    <div>
+      <a href="/" class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">石頭的coding之路</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+        <p class="site-subtitle">好點子沒價值，有價值的是把好點子實現</p>
+  </div>
+
+  <div class="site-nav-right">
+    <div class="toggle popup-trigger">
+        <i class="fa fa-search fa-fw fa-lg"></i>
+    </div>
+  </div>
+</div>
+
+
+<nav class="site-nav">
+  
+  <ul id="menu" class="menu">
+        <li class="menu-item menu-item-home">
+
+    <a href="/" rel="section"><i class="fa fa-fw fa-home"></i>首頁</a>
+
+  </li>
+        <li class="menu-item menu-item-about">
+
+    <a href="/about/" rel="section"><i class="fa fa-fw fa-user"></i>關於</a>
+
+  </li>
+        <li class="menu-item menu-item-course">
+
+    <a href="/Course/" rel="section"><i class="fa fa-fw fa-book"></i>Course</a>
+
+  </li>
+        <li class="menu-item menu-item-tags">
+
+    <a href="/tags/" rel="section"><i class="fa fa-fw fa-tags"></i>標籤<span class="badge">178</span></a>
+
+  </li>
+        <li class="menu-item menu-item-categories">
+
+    <a href="/categories/" rel="section"><i class="fa fa-fw fa-th"></i>分類<span class="badge">83</span></a>
+
+  </li>
+        <li class="menu-item menu-item-archives">
+
+    <a href="/archives/" rel="section"><i class="fa fa-fw fa-archive"></i>歸檔<span class="badge">157</span></a>
+
+  </li>
+        <li class="menu-item menu-item-english">
+
+    <a href="/en/" rel="section"><i class="fa fa-fw fa-language"></i>English</a>
+
+  </li>
+        <li class="menu-item menu-item-topics">
+
+    <a href="/topics/" rel="section"><i class="fa fa-fw fa-bookmark"></i>Topics</a>
+
+  </li>
+      <li class="menu-item menu-item-search">
+        <a role="button" class="popup-trigger"><i class="fa fa-search fa-fw"></i>搜尋
+        </a>
+      </li>
+  </ul>
+
+</nav>
+  <div class="site-search">
+    <div class="popup search-popup">
+    <div class="search-header">
+  <span class="search-icon">
+    <i class="fa fa-search"></i>
+  </span>
+  <div class="search-input-container">
+    <input autocomplete="off" autocorrect="off" autocapitalize="off"
+           placeholder="搜尋..." spellcheck="false"
+           type="search" class="search-input">
+  </div>
+  <span class="popup-btn-close">
+    <i class="fa fa-times-circle"></i>
+  </span>
+</div>
+<div id="search-result"></div>
+
+</div>
+<div class="search-pop-overlay"></div>
+
+  </div>
+</div>
+    </header>
+
+    
+  <div class="back-to-top">
+    <i class="fa fa-arrow-up"></i>
+    <span>0%</span>
+  </div>
+  <div class="reading-progress-bar"></div>
+
+
+    <main class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          
+
+          <div class="content">
+            
+
+  <div class="posts-expand">
+      
+  
+  
+  <article class="post-block " lang="zh-tw">
+      <header class="post-header">
+        <h1 class="post-title">
+          PostgreSQL Prepared Transaction 深度解析：一筆被遺忘的 PREPARE TRANSACTION，如何凍住全庫 VACUUM？
+        </h1>
+
+        <div class="post-meta">
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              <span class="post-meta-item-text">發表於</span>
+
+              <time title="創建時間：2027-01-02 09:16:00" datetime="2027-01-02T09:16:00+08:00">2027-01-02</time>
+            </span>
+            <span class="post-meta-item">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-folder-o"></i>
+              </span>
+              <span class="post-meta-item-text">分類於</span>
+                <span>
+                  <a href="/categories/PostgreSQL/" rel="index"><span>PostgreSQL</span></a>
+                </span>
+                  ，
+                <span>
+                  <a href="/categories/PostgreSQL/Internals/" rel="index"><span>Internals</span></a>
+                </span>
+            </span>
+
+          
+  
+  <span class="post-meta-item">
+    
+      <span class="post-meta-item-icon">
+        <i class="fa fa-comment-o"></i>
+      </span>
+      <span class="post-meta-item-text">Disqus：</span>
+    
+    <a title="disqus" href="/postgresql-prepared-transaction-two-phase-commit-deep-dive/#disqus_thread" itemprop="discussionUrl">
+      <span class="post-comments-count disqus-comment-count" data-disqus-identifier="postgresql-prepared-transaction-two-phase-commit-deep-dive/" itemprop="commentCount"></span>
+    </a>
+  </span>
+  
+  <br>
+            <span class="post-meta-item" title="文章字數">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-file-word-o"></i>
+              </span>
+                <span class="post-meta-item-text">文章字數：</span>
+              <span>7.1k</span>
+            </span>
+            <span class="post-meta-item" title="所需閱讀時間">
+              <span class="post-meta-item-icon">
+                <i class="fa fa-clock-o"></i>
+              </span>
+                <span class="post-meta-item-text">所需閱讀時間 &asymp;</span>
+              <span>6 分鐘</span>
+            </span>
+            <div class="post-description">Prepared transaction 沒有 session、沒有 pid，卻握著鎖、釘住 xmin horizon，連 crash 重啟都清不掉。本文拆兩階段提交的狀態落地機制、孤兒交易的判讀 SQL 與處置決策，附可重現實驗。</div>
+
+        </div>
+      </header>
+
+    
+    
+    
+    <div class="post-body">
+
+      
+        <div class="post-gallery">
+            <img src="/images/og/postgresql-prepared-transaction-two-phase-commit-deep-dive.png">
+        </div>
+        <h2 id="前言：VACUUM-有在跑，表卻一直膨脹，pg-stat-activity-裡什麼都沒有"><a href="#前言：VACUUM-有在跑，表卻一直膨脹，pg-stat-activity-裡什麼都沒有" class="headerlink" title="前言：VACUUM 有在跑，表卻一直膨脹，pg_stat_activity 裡什麼都沒有"></a>前言：VACUUM 有在跑，表卻一直膨脹，<code>pg_stat_activity</code> 裡什麼都沒有</h2><p>有一類膨脹事故的排查會走到死巷：autovacuum 正常觸發、手動 <code>VACUUM</code> 也跑得完，但 dead tuple 就是回收不掉；<code>pg_stat_activity</code> 裡沒有長交易、沒有 idle in transaction，<a href="/postgresql-snapshot-xmin-horizon-deep-dive/">Snapshot 篇</a>講的 horizon 釘子看起來一根都沒有。同時可能還有另一條線索：某張表的列鎖被握著不放，但 <code>pg_locks</code> 裡那筆鎖的 <code>pid</code> 是 <code>NULL</code>——握鎖的人不存在。</p>
+<p>這通常是 <strong>prepared transaction</strong>：一筆跑完 <code>PREPARE TRANSACTION</code>、等外部協調者下第二階段指令的交易，而協調者再也沒回來。它是 horizon 四類釘子裡最隱形的一類，因為它沒有 session 可以查、沒有 process 可以殺，連伺服器重啟都清不掉。</p>
+<p>先講結論：</p>
+<ul>
+<li><strong>Prepared transaction 是「已承諾、未決定」的交易</strong>：第一階段把狀態完整寫到磁碟並保證之後能 commit，session 隨即脫離；第二階段由外部 transaction manager 用 <code>COMMIT PREPARED</code> &#x2F; <code>ROLLBACK PREPARED</code> 收尾。PostgreSQL 只提供參與者那一半，協調者不在資料庫裡。</li>
+<li><strong>它同時釘住三件事</strong>：xmin horizon（全庫 VACUUM 回收邊界）、它取得的所有鎖（列鎖與 table lock）、以及自己的 XID 年齡（極端情況下走向 wraparound 停機保護）。代價與 idle in transaction 相同，但可見性低得多。</li>
+<li><strong>預設是關閉的</strong>：<code>max_prepared_transactions</code> 預設 <code>0</code>，改值需重啟。沒在用兩階段提交的 cluster 保持 <code>0</code>，這類事故就不可能發生；會出事的都是「某個框架或中介層開了、但沒人記得」。</li>
+<li><strong>處置不能反射式 rollback</strong>：協調者可能已在其他參與者（另一座資料庫、訊息佇列）commit。先查協調者紀錄再決定，<code>gid</code> 往往編碼了全域交易資訊。</li>
+</ul>
+<h2 id="一、兩階段提交解決什麼、誰會打開它"><a href="#一、兩階段提交解決什麼、誰會打開它" class="headerlink" title="一、兩階段提交解決什麼、誰會打開它"></a>一、兩階段提交解決什麼、誰會打開它</h2><p>兩階段提交（two-phase commit, 2PC）要解的是跨資源的原子性：一筆業務交易同時改 PostgreSQL 與另一個系統，要嘛全 commit、要嘛全 rollback。協調者在第一階段問所有參與者「準備好沒」；每個參與者把工作持久化並承諾「之後叫我 commit 我一定成功」，投下贊成票；第二階段協調者依全體投票下令 commit 或 rollback。</p>
+<p>在 PostgreSQL 這邊，第一階段就是 <code>PREPARE TRANSACTION &#39;gid&#39;</code>，第二階段是 <code>COMMIT PREPARED &#39;gid&#39;</code> 或 <code>ROLLBACK PREPARED &#39;gid&#39;</code>。官方文件明說這不是給應用程式或互動 session 用的，而是給外部 transaction manager（例如實作 X&#x2F;Open XA 的 Java 應用伺服器與其連線池）用的。實務上會打開它的來源包括：</p>
+<table>
+<thead>
+<tr>
+<th>來源</th>
+<th>形狀</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>XA transaction manager</td>
+<td>Java EE &#x2F; Spring JTA、Atomikos、Narayana 等，跨資料庫與 JMS</td>
+</tr>
+<tr>
+<td>分散式 PostgreSQL 層</td>
+<td>以 prepared transaction 做跨節點原子提交的 sharding 方案</td>
+</tr>
+<tr>
+<td>邏輯複寫 <code>two_phase</code></td>
+<td>PG15+ <code>CREATE SUBSCRIPTION ... WITH (two_phase = on)</code>，prepared 交易在 PREPARE 時就送到 subscriber 以兩階段形式重播</td>
+</tr>
+<tr>
+<td>手工或腳本誤用</td>
+<td>有人把 <code>PREPARE TRANSACTION</code> 當成「先存起來」的存檔點——文件警告的正是這種</td>
+</tr>
+</tbody></table>
+<p>最後一列的邏輯複寫值得注意：<code>two_phase</code> 預設關閉，此時 prepared 交易要等到 <code>COMMIT PREPARED</code> 才送出，CDC 看到的延遲等於 prepared 狀態停留的時間；打開後 subscriber 端也會建立 prepared 交易，publisher 的孤兒會在 subscriber 再長一個孤兒。細節見 <a href="/postgresql-replication-slot-wal-retention-deep-dive/">Replication Slot 篇</a>的保留機制脈絡。</p>
+<p>參數面三個要點（<code>max_prepared_transactions</code>，postmaster context，改值需重啟）：</p>
+<ul>
+<li>預設 <code>0</code> &#x3D; 功能停用，此時 <code>PREPARE TRANSACTION</code> 直接報錯，孤兒不可能產生。</li>
+<li>要用就建議至少設到 <code>max_connections</code>：每個 session 都可能有一筆 pending，prepare 時撞到上限會讓該交易變成 rollback——正是協調者存在要避免的結果。</li>
+<li><strong>Standby 必須設得不小於 primary</strong>，否則 standby 無法接受查詢（recovery 需要相同的 shared memory 來重播 PREPARE 紀錄）。調整順序是先 standby、後 primary；primary 先調高會讓正在跑的 hot standby 暫停 recovery 直到重啟跟上。</li>
+</ul>
+<h2 id="二、PREPARE-的那一刻：狀態落地，session-脫離"><a href="#二、PREPARE-的那一刻：狀態落地，session-脫離" class="headerlink" title="二、PREPARE 的那一刻：狀態落地，session 脫離"></a>二、PREPARE 的那一刻：狀態落地，session 脫離</h2><p><code>PREPARE TRANSACTION</code> 執行時，核心把這筆交易「凍結」成一份可獨立存活的狀態（<code>src/backend/access/transam/twophase.c</code>）：</p>
+<ol>
+<li><strong>狀態寫入 WAL 與 <code>pg_twophase</code> 目錄</strong>：交易持有的鎖清單、subtransaction、cache invalidation 訊息等被序列化成 state file（檔名即 XID），並寫一筆 prepare WAL 紀錄。Crash 後 recovery 會把這些狀態讀回來——log 裡的 <code>recovering prepared transaction ... from shared memory</code> 就是它。</li>
+<li><strong>佔用一個 dummy PGPROC 槽位</strong>：prepared 交易在 shared memory 的 ProcArray 裡保留一個沒有 backend 的條目，數量上限就是 <code>max_prepared_transactions</code>。這是它能繼續釘住 horizon、繼續握鎖的機制原因：對 snapshot 掃描與 lock manager 而言，它就是一筆「還在跑」的交易，只是背後沒有 process。</li>
+<li><strong>Session 立刻自由</strong>：從發出指令的 session 看，<code>PREPARE TRANSACTION</code> 像 <code>ROLLBACK</code>——交易結束、效果不可見（commit prepared 後才會重新可見）。<code>gid</code> 是任意字串（小於 200 bytes、同時存在的 prepared 交易間不可重複），是之後找回它的唯一把手。</li>
+</ol>
+<p>幾個限制也來自「狀態必須能脫離 session」這個前提：碰過 temporary table、建了 <code>WITH HOLD</code> cursor、或執行過 <code>LISTEN</code> &#x2F; <code>UNLISTEN</code> &#x2F; <code>NOTIFY</code> 的交易不能 prepare；<code>SET</code>（非 <code>LOCAL</code>）改的參數在 prepare 後仍留在 session，不受之後 commit&#x2F;rollback prepared 影響。</p>
+<h2 id="三、三重代價：為什麼一筆孤兒凍住全庫"><a href="#三、三重代價：為什麼一筆孤兒凍住全庫" class="headerlink" title="三、三重代價：為什麼一筆孤兒凍住全庫"></a>三、三重代價：為什麼一筆孤兒凍住全庫</h2><p><strong>代價一：xmin horizon 被釘在它的 XID。</strong> Prepared 交易的 XID 視為進行中，全庫最舊 horizon 不會越過它；它之後產生的 dead tuple（不論哪張表）都不能回收，autovacuum 跑再勤也只是空轉。這與 <a href="/postgresql-snapshot-xmin-horizon-deep-dive/">Snapshot 篇</a>的 idle in transaction 是同一條邊界，差別只在你查 <code>pg_stat_activity</code> 找不到它。放著不管，<code>age(transaction)</code> 隨全庫交易量成長，極端情況下觸發 <a href="/postgresql-xid-wraparound-freeze-deep-dive/">XID Wraparound 篇</a>講的停機保護——文件把這句警告直接寫在 <code>PREPARE TRANSACTION</code> 頁面上。</p>
+<p><strong>代價二：鎖握著不放，且沒有 pid。</strong> 它取得的列鎖與 table lock 全部保留。其他 session 更新同一列會等、對同一張表下 DDL 會排隊，<code>pg_locks</code> 裡這些鎖的 <code>pid</code> 是 <code>NULL</code>，<code>pg_blocking_pids()</code> 也給不出可殺的對象——<a href="/postgresql-lock-manager-deadlock-pg-locks-deep-dive/">Lock Manager 篇</a>的等待佇列照常運作，只是隊首是一個不存在的人。常見的 timeout 防線全部失效：<code>idle_in_transaction_session_timeout</code> 管的是 session，它沒有 session；<code>pg_terminate_backend()</code> 沒有 pid 可殺；重啟伺服器它會被 recovery 讀回來。</p>
+<p><strong>代價三：決定權不在你手上。</strong> 一旦投了贊成票，參與者就放棄了單方面 abort 的權利。協調者可能已經在其他參與者 commit、可能還沒決定、也可能永遠消失。DBA 看到的只是一筆停滯的 prepared 交易，無法從資料庫內部判斷正確的收尾方向——這是 2PC 的本質取捨，不是 PostgreSQL 的缺陷。</p>
+<h2 id="四、怎麼確認是它：三個觀測點"><a href="#四、怎麼確認是它：三個觀測點" class="headerlink" title="四、怎麼確認是它：三個觀測點"></a>四、怎麼確認是它：三個觀測點</h2><figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br></pre></td><td class="code"><pre><span class="line"><span class="comment">-- 1. 功能有沒有開（0 = 不可能是它，回去查長交易與 slot）</span></span><br><span class="line"><span class="keyword">SHOW</span> max_prepared_transactions;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 2. 孤兒清單：prepared 超過幾秒就可疑，超過一小時幾乎確定是孤兒</span></span><br><span class="line"><span class="keyword">SELECT</span> gid, database, owner, prepared,</span><br><span class="line">       now() <span class="operator">-</span> prepared <span class="keyword">AS</span> prepared_for,</span><br><span class="line">       transaction <span class="keyword">AS</span> xid, age(transaction) <span class="keyword">AS</span> xid_age</span><br><span class="line"><span class="keyword">FROM</span> pg_prepared_xacts</span><br><span class="line"><span class="keyword">ORDER</span> <span class="keyword">BY</span> prepared;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 3. 它握的鎖：pid IS NULL 是簽名</span></span><br><span class="line"><span class="keyword">SELECT</span> locktype, relation::regclass, mode, granted</span><br><span class="line"><span class="keyword">FROM</span> pg_locks</span><br><span class="line"><span class="keyword">WHERE</span> pid <span class="keyword">IS</span> <span class="keyword">NULL</span>;</span><br></pre></td></tr></table></figure>
+
+<p>判讀順序：先確認功能開著，再看 <code>pg_prepared_xacts</code>（cluster-wide，所有 database 都看得到）有沒有老條目，最後用 <code>pid IS NULL</code> 的鎖確認影響範圍。把它的 <code>age(transaction)</code> 與 <code>pg_stat_activity</code> 的 <code>age(backend_xmin)</code>、<code>pg_replication_slots</code> 的 <code>age(xmin)</code> 放在一起比，誰最老誰就是 horizon 的釘子——不要只查其中一處就下結論。</p>
+<h2 id="五、可重現實驗：十分鐘看懂三重代價"><a href="#五、可重現實驗：十分鐘看懂三重代價" class="headerlink" title="五、可重現實驗：十分鐘看懂三重代價"></a>五、可重現實驗：十分鐘看懂三重代價</h2><p>前提：測試實例設 <code>max_prepared_transactions = 10</code> 並重啟。以下不附實測輸出，數字以你的環境為準：</p>
+<figure class="highlight sql"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br><span class="line">14</span><br><span class="line">15</span><br><span class="line">16</span><br><span class="line">17</span><br><span class="line">18</span><br><span class="line">19</span><br><span class="line">20</span><br><span class="line">21</span><br><span class="line">22</span><br><span class="line">23</span><br><span class="line">24</span><br></pre></td><td class="code"><pre><span class="line"><span class="keyword">CREATE TABLE</span> twopc_demo (id <span class="type">int</span> <span class="keyword">PRIMARY KEY</span>, note text);</span><br><span class="line"><span class="keyword">INSERT INTO</span> twopc_demo <span class="keyword">VALUES</span> (<span class="number">1</span>, <span class="string">&#x27;before&#x27;</span>), (<span class="number">2</span>, <span class="string">&#x27;churn&#x27;</span>);</span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session A：改一列後 prepare，然後離開（或直接關閉連線）</span></span><br><span class="line"><span class="keyword">BEGIN</span>;</span><br><span class="line"><span class="keyword">UPDATE</span> twopc_demo <span class="keyword">SET</span> note <span class="operator">=</span> <span class="string">&#x27;prepared&#x27;</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;</span><br><span class="line"><span class="keyword">PREPARE</span> TRANSACTION <span class="string">&#x27;demo-orphan-1&#x27;</span>;</span><br><span class="line"><span class="comment">-- 此刻 A 已無交易；但列鎖與 horizon 都還在</span></span><br><span class="line"></span><br><span class="line"><span class="comment">-- Session B：看得到舊值；更新同一列會等（先設 lock_timeout 避免卡死）</span></span><br><span class="line"><span class="keyword">SET</span> lock_timeout <span class="operator">=</span> <span class="string">&#x27;2s&#x27;</span>;</span><br><span class="line"><span class="keyword">SELECT</span> <span class="operator">*</span> <span class="keyword">FROM</span> twopc_demo <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;          <span class="comment">-- 仍是 &#x27;before&#x27;</span></span><br><span class="line"><span class="keyword">UPDATE</span> twopc_demo <span class="keyword">SET</span> note <span class="operator">=</span> <span class="string">&#x27;b&#x27;</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">1</span>;  <span class="comment">-- 等待後逾時</span></span><br><span class="line"><span class="keyword">SELECT</span> gid, age(transaction) <span class="keyword">FROM</span> pg_prepared_xacts;</span><br><span class="line"><span class="keyword">SELECT</span> locktype, mode <span class="keyword">FROM</span> pg_locks <span class="keyword">WHERE</span> pid <span class="keyword">IS</span> <span class="keyword">NULL</span>;</span><br><span class="line"></span><br><span class="line"><span class="comment">-- 在沒被鎖的列製造 dead tuple 後 vacuum：回收邊界被 prepared 的 XID 擋住</span></span><br><span class="line"><span class="keyword">UPDATE</span> twopc_demo <span class="keyword">SET</span> note <span class="operator">=</span> <span class="string">&#x27;x&#x27;</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">2</span>;</span><br><span class="line"><span class="keyword">UPDATE</span> twopc_demo <span class="keyword">SET</span> note <span class="operator">=</span> <span class="string">&#x27;y&#x27;</span> <span class="keyword">WHERE</span> id <span class="operator">=</span> <span class="number">2</span>;</span><br><span class="line">VACUUM (VERBOSE) twopc_demo;  <span class="comment">-- 觀察 oldest xmin 與 not removed 的敘述</span></span><br><span class="line"></span><br><span class="line"><span class="comment">-- 收尾：二選一，之後鎖與 horizon 同時釋放</span></span><br><span class="line"><span class="keyword">ROLLBACK</span> PREPARED <span class="string">&#x27;demo-orphan-1&#x27;</span>;</span><br><span class="line"><span class="comment">-- 或 COMMIT PREPARED &#x27;demo-orphan-1&#x27;;  -- &#x27;prepared&#x27; 會在此刻才可見</span></span><br></pre></td></tr></table></figure>
+
+<p>值得親手驗證的兩個點：prepare 後關閉 Session A 的連線、甚至重啟伺服器，<code>pg_prepared_xacts</code> 裡的條目都還在；<code>COMMIT PREPARED</code> 後 B 立刻看到新值，證明「效果在 prepare 時凍結、在 commit prepared 時才發布」。</p>
+<h2 id="六、處置決策：先找協調者，再下指令"><a href="#六、處置決策：先找協調者，再下指令" class="headerlink" title="六、處置決策：先找協調者，再下指令"></a>六、處置決策：先找協調者，再下指令</h2><ol>
+<li><strong>先查協調者紀錄，不要先 rollback。</strong> 從 <code>gid</code> 格式（XA 的 gid 通常編碼 format ID、全域交易 ID、branch qualifier）與 <code>owner</code>、<code>prepared</code> 時間，找回是哪個應用&#x2F;框架開的、它當時在跟誰做跨資源交易。協調者 log 說已 commit 就 <code>COMMIT PREPARED</code>，說已 abort 或從未決定才 <code>ROLLBACK PREPARED</code>。查不到紀錄時，把它當業務決策處理：錯誤 rollback 會讓跨系統交易少一半且無任何警報。</li>
+<li><strong>指令的執行條件</strong>：必須連到 <code>pg_prepared_xacts.database</code> 指的那個 database（在別的 database 執行會得到 <code>prepared transaction belongs to another database</code>），身分要是原 owner 或 superuser，且不能在 transaction block 內執行。</li>
+<li><strong>不要用重啟或殺連線當解法</strong>：兩者都清不掉它，只會浪費事故時間。唯一的出口就是第二階段指令。</li>
+<li><strong>事後關門</strong>：確認沒有合法用途後，把 <code>max_prepared_transactions</code> 調回 <code>0</code>（需重啟、standby 同步調整）；還要用 2PC 的話，給 <code>pg_prepared_xacts</code> 加監控告警——<code>prepared</code> 超過協調者正常收尾時間（通常是秒級）就通知，不要等膨脹事故才發現。</li>
+</ol>
+<h2 id="七、實務檢查清單"><a href="#七、實務檢查清單" class="headerlink" title="七、實務檢查清單"></a>七、實務檢查清單</h2><ul>
+<li><input disabled="" type="checkbox"> 盤點每個 cluster 的 <code>max_prepared_transactions</code>：非 0 的要能說出是哪個協調者在用，說不出的排程調回 0。</li>
+<li><input disabled="" type="checkbox"> 監控 <code>pg_prepared_xacts</code> 的最老 <code>prepared</code> 年齡；健康狀態下它應該幾乎永遠是空的，出現條目且停留超過秒級就告警。</li>
+<li><input disabled="" type="checkbox"> 膨脹或鎖等待排查時，horizon 釘子四處一起查：<code>pg_stat_activity.backend_xmin</code>、<code>pg_prepared_xacts</code>、<code>pg_replication_slots</code>、standby feedback。</li>
+<li><input disabled="" type="checkbox"> <code>pg_locks</code> 出現 <code>pid IS NULL</code> 的鎖，就是 prepared 交易在握鎖；不要找 pid 殺，找協調者。</li>
+<li><input disabled="" type="checkbox"> 調整 <code>max_prepared_transactions</code> 時 standby 先行、primary 後行，且兩邊都不小於 primary 的需求；要用就至少 <code>max_connections</code>。</li>
+<li><input disabled="" type="checkbox"> 邏輯複寫開 <code>two_phase</code> 前，先確認 publisher 與 subscriber 兩邊都有 prepared 交易的監控與收尾流程。</li>
+<li><input disabled="" type="checkbox"> 處置孤兒前先查協調者紀錄決定 commit&#x2F;rollback 方向，並記錄決策依據；不要寫自動 rollback 的排程。</li>
+</ul>
+<p>Prepared transaction 是 PostgreSQL 少數「預設關閉、文件明說不要亂用」的功能，這個姿態本身就是設計訊息：兩階段提交用可用性換跨資源原子性，參與者承諾之後只能等待。理解它佔著 dummy PGPROC、狀態落地 <code>pg_twophase</code> 的機制後，<code>pid IS NULL</code> 的鎖與查不到人的 horizon 就不再是靈異現象，而是一筆等不到協調者的承諾。更多同主題文章在 <a href="/topics/postgresql-internals-performance/">PostgreSQL Internals and Performance</a>。</p>
+<h2 id="參考資料"><a href="#參考資料" class="headerlink" title="參考資料"></a>參考資料</h2><ul>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/sql-prepare-transaction.html">PostgreSQL 18 Documentation — PREPARE TRANSACTION</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/sql-commit-prepared.html">PostgreSQL 18 Documentation — COMMIT PREPARED</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/view-pg-prepared-xacts.html">PostgreSQL 18 Documentation — pg_prepared_xacts</a></li>
+<li><a target="_blank" rel="noopener" href="https://www.postgresql.org/docs/18/sql-createsubscription.html">PostgreSQL 18 Documentation — CREATE SUBSCRIPTION（two_phase）</a></li>
+<li>原始碼：<code>src/backend/access/transam/twophase.c</code>（prepared 狀態的序列化與 dummy PGPROC）、<code>src/backend/access/transam/twophase_rmgr.c</code>（prepare&#x2F;commit&#x2F;rollback 的 WAL 重播）、<code>src/include/access/twophase.h</code>（<code>GlobalTransactionData</code>）</li>
+</ul>
+<p><strong>此文作者</strong>：Daniel Shih(石頭)<br /><strong>此文地址</strong>：<a href="https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/">https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/</a><br /><strong>版權聲明</strong>：本博客所有文章除特別聲明外，均採用 <a target="_blank" rel="noopener" href="https://creativecommons.org/licenses/by-nc-sa/3.0/tw/">CC BY-NC-SA 3.0 TW</a> 許可協議。轉載請註明出處！</p>
+
+    </div>
+
+    
+    
+    
+      
+  <div class="popular-posts-header">相關文章</div>
+  <ul class="popular-posts">
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-snapshot-xmin-horizon-deep-dive/" rel="bookmark">PostgreSQL Snapshot 與 xmin Horizon 深度解析：為什麼一個 idle in transaction 擋住全庫 VACUUM？</a></div>
+        <div class="popular-posts-excerpt"><p>Snapshot 不是資料副本，而是 xmin/xmax/xip 三元組；全庫最舊的 backend_xmin 決定 VACUUM 能回收到哪。本文拆 ProcArray、horizon 四類釘子與判讀 SQL，附雙 session 可重現實驗。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-btree-deduplication-index-bloat-deep-dive/" rel="bookmark">PostgreSQL B-tree 去重與 Index Bloat 深度解析：posting list、bottom-up deletion 與 REINDEX CONCURRENTLY 的代價</a></div>
+        <div class="popular-posts-excerpt"><p>低基數欄位的 B-tree 為什麼沒有想像中大、更新頻繁的 index 又為什麼只漲不縮？本文拆 posting list 去重、bottom-up deletion 兩道增量清理，與 REINDEX CONCURRENTLY 的兩次掃描代價，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/" rel="bookmark">PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？</a></div>
+        <div class="popular-posts-excerpt"><p>每個 backend 只在 shared memory 公告 64 個 subxid；超過後，其他 session 的可見性判斷被迫查 pg_subtrans SLRU。本文拆 overflow 機制、隱形 subtransaction 來源與判讀 SQL，附可重現實驗。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-hotupdate-vacuum/" rel="bookmark">postgresql HOT (heap only tuple) update 深入淺出</a></div>
+        <div class="popular-posts-excerpt"><p>深入解析 PostgreSQL HOT (Heap Only Tuple) update：同 page 新版本如何免新增索引項目、fillfactor 為什麼決定 HOT 成敗、如何用 n_tup_hot_upd / n_tup_newpage_upd 量測 HOT 比例，以及 PG16 起 BRIN summarizing index 不再擋 HOT 的例外</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-lock-manager-deadlock-pg-locks-deep-dive/" rel="bookmark">PostgreSQL Lock Manager 深度解析：為什麼一個 ALTER TABLE 讓全站查詢排隊、deadlock 又是誰被犧牲？</a></div>
+        <div class="popular-posts-excerpt"><p>一個 ALTER TABLE 等不到鎖，後面的 SELECT 卻全部卡住——這不是 bug，是 lock queue 的公平性。本文拆 8 種 table lock mode、4 種 row lock、wait queue 的 soft block、deadlock 偵測與 pg_locks 判讀，附三 session 可重現實驗。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-planner-statistics-analyze-mcv-histogram-deep-dive/" rel="bookmark">PostgreSQL Planner 統計資訊深度解析：ANALYZE 如何用 MCV 與 histogram 決定你的執行計畫</a></div>
+        <div class="popular-posts-excerpt"><p>EXPLAIN 預估 rows 差一百倍時，問題通常不在 cost 參數，而在統計資訊。本文拆 ANALYZE 的抽樣、MCV、histogram、n_distinct 與 extended statistics，附可重現 SQL 與判讀方法。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-shared-buffers-clock-sweep-deep-dive/" rel="bookmark">PostgreSQL Shared Buffers 深度解析：Clock Sweep 如何決定哪一頁被踢出快取？</a></div>
+        <div class="popular-posts-excerpt"><p>shared_buffers 不是 LRU：每個 buffer 有 0–5 的 usage_count，clock sweep 逐圈扣分找 victim。本文拆 BufferDesc、pin、dirty victim、ring buffer 與 pg_buffercache/pg_stat_io 判讀，附可重現 SQL。</p></div>
+    </li>
+    <li class="popular-posts-item">
+      <div class="popular-posts-title"><a href="/postgresql-visibility-map-index-only-scan-heap-fetches/" rel="bookmark">PostgreSQL Index Only Scan 為什麼還在讀 Heap？Visibility Map 與 Heap Fetches 深度解析</a></div>
+        <div class="popular-posts-excerpt"><p>Index Only Scan 不是保證不讀 heap：index entry 沒有 xmin/xmax，可見性要靠 visibility map 的 all-visible bit。本文拆 VM 兩種 bit、誰設定誰清除、planner 如何用 relallvisible 估成本，附可重現 SQL。</p></div>
+    </li>
+  </ul>
+<div style="text-align: center;">
+    如果本文對您幫助很大，可<a href="https://www.jkos.com/">街口支付</a>斗內鼓勵石頭^^
+</div>
+
+<img src="/images/donation-qr.png" alt="街口支付斗內 QR Code" width="1080" height="874" loading="lazy" style="max-width: 100%; height: auto;">
+
+        
+
+  <div class="followme">
+    <p>歡迎關注我的其它發布渠道</p>
+
+    <div class="social-list">
+
+            <div class="social-item">
+              <a target="_blank" class="social-link" href="/atom.xml">
+                <span class="icon">
+                  <i class="fa fa-rss"></i>
+                </span>
+
+                <span class="label">RSS</span>
+              </a>
+            </div>
+    </div>
+  </div>
+
+
+      <aside class="topic-hub-link"><p>主題專區: <a href="https://isdaniel.github.io/topics/postgresql-internals-performance/">PostgreSQL 內核與效能調校</a></p></aside>
+<footer class="post-footer">
+          <div class="post-tags">
+              <a href="/tags/PostgreSQL/" rel="tag"># PostgreSQL</a>
+              <a href="/tags/Performance/" rel="tag"># Performance</a>
+              <a href="/tags/Vacuum/" rel="tag"># Vacuum</a>
+              <a href="/tags/Internals/" rel="tag"># Internals</a>
+              <a href="/tags/MVCC/" rel="tag"># MVCC</a>
+          </div>
+
+        
+
+
+        
+    <div class="post-nav">
+      <div class="post-nav-item">
+    <a href="/postgresql-subtransaction-overflow-pg-subtrans-deep-dive/" rel="prev" title="PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？">
+      <i class="fa fa-chevron-left"></i> PostgreSQL Subtransaction 深度解析：為什麼第 65 個 SAVEPOINT 讓全庫查詢一起變慢？
+    </a></div>
+      <div class="post-nav-item"></div>
+    </div>
+      </footer>
+    
+  </article>
+  
+  
+  
+
+  </div>
+
+
+          </div>
+          
+    
+  <div class="comments">
+    <div id="disqus_thread">
+      <noscript>Please enable JavaScript to view the comments powered by Disqus.</noscript>
+    </div>
+  </div>
+  
+
+<script>
+  window.addEventListener('tabs:register', () => {
+    let activeClass = CONFIG.comments.activeClass;
+    if (CONFIG.comments.storage) {
+      activeClass = localStorage.getItem('comments_active') || activeClass;
+    }
+    if (activeClass) {
+      let activeTab = document.querySelector(`a[href="#comment-${activeClass}"]`);
+      if (activeTab) {
+        activeTab.click();
+      }
+    }
+  });
+  if (CONFIG.comments.storage) {
+    window.addEventListener('tabs:click', event => {
+      if (!event.target.matches('.tabs-comment .tab-content .tab-pane')) return;
+      let commentClass = event.target.classList[1];
+      localStorage.setItem('comments_active', commentClass);
+    });
+  }
+</script>
+
+        </div>
+          
+  
+  <div class="toggle sidebar-toggle">
+    <span class="toggle-line toggle-line-first"></span>
+    <span class="toggle-line toggle-line-middle"></span>
+    <span class="toggle-line toggle-line-last"></span>
+  </div>
+
+  <aside class="sidebar">
+    <div class="sidebar-inner">
+
+      <ul class="sidebar-nav motion-element">
+        <li class="sidebar-nav-toc">
+          文章目錄
+        </li>
+        <li class="sidebar-nav-overview">
+          本站概要
+        </li>
+      </ul>
+
+      <!--noindex-->
+      <div class="post-toc-wrap sidebar-panel">
+          <div class="post-toc motion-element"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%89%8D%E8%A8%80%EF%BC%9AVACUUM-%E6%9C%89%E5%9C%A8%E8%B7%91%EF%BC%8C%E8%A1%A8%E5%8D%BB%E4%B8%80%E7%9B%B4%E8%86%A8%E8%84%B9%EF%BC%8Cpg-stat-activity-%E8%A3%A1%E4%BB%80%E9%BA%BC%E9%83%BD%E6%B2%92%E6%9C%89"><span class="nav-number">1.</span> <span class="nav-text">前言：VACUUM 有在跑，表卻一直膨脹，pg_stat_activity 裡什麼都沒有</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%80%E3%80%81%E5%85%A9%E9%9A%8E%E6%AE%B5%E6%8F%90%E4%BA%A4%E8%A7%A3%E6%B1%BA%E4%BB%80%E9%BA%BC%E3%80%81%E8%AA%B0%E6%9C%83%E6%89%93%E9%96%8B%E5%AE%83"><span class="nav-number">2.</span> <span class="nav-text">一、兩階段提交解決什麼、誰會打開它</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%8C%E3%80%81PREPARE-%E7%9A%84%E9%82%A3%E4%B8%80%E5%88%BB%EF%BC%9A%E7%8B%80%E6%85%8B%E8%90%BD%E5%9C%B0%EF%BC%8Csession-%E8%84%AB%E9%9B%A2"><span class="nav-number">3.</span> <span class="nav-text">二、PREPARE 的那一刻：狀態落地，session 脫離</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%89%E3%80%81%E4%B8%89%E9%87%8D%E4%BB%A3%E5%83%B9%EF%BC%9A%E7%82%BA%E4%BB%80%E9%BA%BC%E4%B8%80%E7%AD%86%E5%AD%A4%E5%85%92%E5%87%8D%E4%BD%8F%E5%85%A8%E5%BA%AB"><span class="nav-number">4.</span> <span class="nav-text">三、三重代價：為什麼一筆孤兒凍住全庫</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%9B%9B%E3%80%81%E6%80%8E%E9%BA%BC%E7%A2%BA%E8%AA%8D%E6%98%AF%E5%AE%83%EF%BC%9A%E4%B8%89%E5%80%8B%E8%A7%80%E6%B8%AC%E9%BB%9E"><span class="nav-number">5.</span> <span class="nav-text">四、怎麼確認是它：三個觀測點</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%BA%94%E3%80%81%E5%8F%AF%E9%87%8D%E7%8F%BE%E5%AF%A6%E9%A9%97%EF%BC%9A%E5%8D%81%E5%88%86%E9%90%98%E7%9C%8B%E6%87%82%E4%B8%89%E9%87%8D%E4%BB%A3%E5%83%B9"><span class="nav-number">6.</span> <span class="nav-text">五、可重現實驗：十分鐘看懂三重代價</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%85%AD%E3%80%81%E8%99%95%E7%BD%AE%E6%B1%BA%E7%AD%96%EF%BC%9A%E5%85%88%E6%89%BE%E5%8D%94%E8%AA%BF%E8%80%85%EF%BC%8C%E5%86%8D%E4%B8%8B%E6%8C%87%E4%BB%A4"><span class="nav-number">7.</span> <span class="nav-text">六、處置決策：先找協調者，再下指令</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E4%B8%83%E3%80%81%E5%AF%A6%E5%8B%99%E6%AA%A2%E6%9F%A5%E6%B8%85%E5%96%AE"><span class="nav-number">8.</span> <span class="nav-text">七、實務檢查清單</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#%E5%8F%83%E8%80%83%E8%B3%87%E6%96%99"><span class="nav-number">9.</span> <span class="nav-text">參考資料</span></a></li></ol></div>
+      </div>
+      <!--/noindex-->
+
+      <div class="site-overview-wrap sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+    <img class="site-author-image" itemprop="image" alt="Daniel Shih"
+      src="https://avatars0.githubusercontent.com/u/9159452?s=460&v=4">
+  <p class="site-author-name" itemprop="name">Daniel Shih</p>
+  <div class="site-description" itemprop="description">專注於 PostgreSQL、軟體工程、原始碼與 AI 的技術筆記與實作分享</div>
+</div>
+<div class="site-state-wrap motion-element">
+  <nav class="site-state">
+      <div class="site-state-item site-state-posts">
+          <a href="/archives/">
+        
+          <span class="site-state-item-count">157</span>
+          <span class="site-state-item-name">文章</span>
+        </a>
+      </div>
+      <div class="site-state-item site-state-categories">
+            <a href="/categories/">
+          
+        <span class="site-state-item-count">83</span>
+        <span class="site-state-item-name">分類</span></a>
+      </div>
+      <div class="site-state-item site-state-tags">
+            <a href="/tags/">
+          
+        <span class="site-state-item-count">178</span>
+        <span class="site-state-item-name">標籤</span></a>
+      </div>
+  </nav>
+</div>
+  <div class="links-of-author motion-element">
+      <span class="links-of-author-item">
+        <a href="https://github.com/isdaniel" title="GitHub → https:&#x2F;&#x2F;github.com&#x2F;isdaniel" rel="noopener" target="_blank"><i class="fa fa-fw fa-github"></i>GitHub</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="mailto:dog830228@gmail.com" title="Email → mailto:dog830228@gmail.com" rel="noopener" target="_blank"><i class="fa fa-fw fa-envelope"></i>Email</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://www.facebook.com/profile.php?id=100001400319136" title="FaceBook → https:&#x2F;&#x2F;www.facebook.com&#x2F;profile.php?id&#x3D;100001400319136" rel="noopener" target="_blank"><i class="fa fa-fw fa-facebook"></i>FaceBook</a>
+      </span>
+      <span class="links-of-author-item">
+        <a href="https://stackoverflow.com/users/5176071/d-shih" title="StackOverflow → https:&#x2F;&#x2F;stackoverflow.com&#x2F;users&#x2F;5176071&#x2F;d-shih" rel="noopener" target="_blank"><i class="fa fa-fw fa-stack-overflow"></i>StackOverflow</a>
+      </span>
+  </div>
+
+
+
+<p><a href="https://stackoverflow.com/users/5176071/d-shih"><img alt="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" height="58" src="https://stackoverflow.com/users/flair/5176071.png?theme=dark" title="profile for D-Shih at Stack Overflow, Q&amp;A for professional and enthusiast programmers" width="208" /> </a></p>
+
+Certifications：
+
+<div data-iframe-width="150" data-iframe-height="270" data-share-badge-id="41c9e6a3-2a37-49e1-9a53-37e0bfa9e6e1" data-share-badge-host="https://www.credly.com"></div><script type="text/javascript" async src="//cdn.credly.com/assets/utilities/embed.js"></script>
+
+      </div>
+
+    </div>
+  </aside>
+  <div id="sidebar-dimmer"></div>
+
+
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="footer-inner">
+        
+
+<div class="copyright">
+  
+  &copy; 
+  <span itemprop="copyrightYear">2027</span>
+  <span class="with-love">
+    <i class="fa fa-user"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Daniel Shih</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-area-chart"></i>
+    </span>
+    <span title="總字數">943k</span>
+    <span class="post-meta-divider">|</span>
+    <span class="post-meta-item-icon">
+      <i class="fa fa-coffee"></i>
+    </span>
+    <span title="所需總閱讀時間">14:17</span>
+</div>
+  <div class="powered-by">由 <a href="https://hexo.io/" class="theme-link" rel="noopener" target="_blank">Hexo</a> 強力驅動 v8.1.2
+  </div>
+  <span class="post-meta-divider">|</span>
+  <div class="theme-info">主題 – <a href="https://theme-next.org/" class="theme-link" rel="noopener" target="_blank">NexT.Gemini</a> v7.7.2
+  </div>
+
+        
+
+
+
+
+
+
+
+
+      </div>
+    </footer>
+  </div>
+
+  
+  <script src="/lib/anime.min.js"></script>
+  <script src="//cdn.jsdelivr.net/npm/lozad@1/dist/lozad.min.js"></script>
+  <script src="/lib/velocity/velocity.min.js"></script>
+  <script src="/lib/velocity/velocity.ui.min.js"></script>
+
+<script src="/js/utils.js"></script>
+
+<script src="/js/motion.js"></script>
+
+
+<script src="/js/schemes/pisces.js"></script>
+
+
+<script src="/js/next-boot.js"></script>
+
+
+
+
+  
+
+
+
+
+  
+<script src="/js/local-search.js"></script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+
+  
+  <script src="//cdn.jsdelivr.net/npm/quicklink@1/dist/quicklink.umd.js"></script>
+  <script>
+      window.addEventListener('load', () => {
+      quicklink({
+        timeout : 3000,
+        priority: true,
+        ignores : [uri => uri.includes('#'),uri => uri == 'https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/',]
+      });
+      });
+  </script>
+
+<script>
+  function loadCount() {
+    var d = document, s = d.createElement('script');
+    s.src = 'https://danielshih.disqus.com/count.js';
+    s.id = 'dsq-count-scr';
+    (d.head || d.body).appendChild(s);
+  }
+  // defer loading until the whole page loading is completed
+  window.addEventListener('load', loadCount, false);
+</script>
+<script>
+  var disqus_config = function() {
+    this.page.url = "https://isdaniel.github.io/postgresql-prepared-transaction-two-phase-commit-deep-dive/";
+    this.page.identifier = "postgresql-prepared-transaction-two-phase-commit-deep-dive/";
+    this.page.title = "PostgreSQL Prepared Transaction 深度解析：一筆被遺忘的 PREPARE TRANSACTION，如何凍住全庫 VACUUM？";
+    };
+  NexT.utils.loadComments(document.querySelector('#disqus_thread'), () => {
+    if (window.DISQUS) {
+      DISQUS.reset({
+        reload: true,
+        config: disqus_config
+      });
+    } else {
+      var d = document, s = d.createElement('script');
+      s.src = 'https://danielshih.disqus.com/embed.js';
+      s.setAttribute('data-timestamp', '' + +new Date());
+      (d.head || d.body).appendChild(s);
+    }
+  });
+</script>
+
+</body>
+</html>
